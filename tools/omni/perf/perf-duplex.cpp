@@ -509,7 +509,8 @@ int main(int argc, char ** argv) {
     // 2a:放开日志阈值到 TRACE(4),让 LLAMA_LOG_INFO 级的 "offloaded N/N layers to GPU" /
     // "HTP* model buffer size" 等设备归属证据行落入 run.log(默认 INFO(3) 会滤掉映射成
     // TRACE 的 llama 系输出)。只改阈值,不碰任何计算逻辑。
-    common_log_set_verbosity_thold(LOG_LEVEL_TRACE);
+    // 诊断门控:OMNI_LOG_DEBUG=1 时放开到 DEBUG(5),让 GGML_SCHED_DEBUG / GGML_HEXAGON_PROFILE 的 DEBUG 级行进 run.log;默认关闭。
+    common_log_set_verbosity_thold(std::getenv("OMNI_LOG_DEBUG") && std::atoi(std::getenv("OMNI_LOG_DEBUG")) > 0 ? LOG_LEVEL_DEBUG : LOG_LEVEL_TRACE);
 
     auto ctx_omni = omni_init(&params, media_type, use_tts, tts_bin_dir,
                               /*tts_gpu_layers=*/-1, /*token2wav_device=*/token2wav_device,

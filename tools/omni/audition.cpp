@@ -1329,6 +1329,7 @@ struct audition_model_loader {
 
 struct audition_ctx * audition_init(const char * fname, struct audition_context_params audition_params) {
     audition_g_logger_state.verbosity_thold = audition_params.verbosity;
+    g_logger_state.verbosity_thold = audition_params.verbosity; // LOG_* macros read g_logger_state; without this the load-time INFO lines are dropped until vision_init runs
     audition_ctx * ctx_audio = nullptr;
 
     LOG_INF("%s: initializing audition model from '%s'\n", __func__, fname);
