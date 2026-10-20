@@ -200,7 +200,12 @@ struct vision_ctx {
 
     ggml_backend_t backend = nullptr;
     ggml_backend_t backend_cpu = nullptr;
-    ggml_backend_buffer_ptr buf;
+    std::vector<ggml_backend_buffer_ptr> weight_bufs; // weight buffers (one or more per buffer type)
+
+    // weight buffer type selection (see omni_select_weight_bufts)
+    int  weight_probe_rows  = 0;     // matmul rows of the graph used for the selection
+    bool weight_extra_buft  = false; // true if at least one weight uses a non-default buffer type
+    bool weight_rows_warned = false;
 
     int max_nodes = 8192;
     
@@ -353,7 +358,7 @@ struct vision_graph {
         // resampler projector (it is just another transformer)
 
         ggml_tensor * q = model.mm_model_query;
-        ggml_tensor * v = ggml_mul_mat(ctx0, model.mm_model_kv_proj, embeddings);
+        ggml_tensor * v = build_lin(model.mm_model_kv_proj, embeddings);
 
         // norm
         q = build_norm(q, model.mm_model_ln_q_w, model.mm_model_ln_q_b, NORM_TYPE_NORMAL, eps, -1);
@@ -369,13 +374,13 @@ struct vision_graph {
             int n_head = n_embd/d_head;
             int num_query = ctx->model.hparams.minicpmv_query_num;
             ggml_tensor * Q = ggml_add(ctx0,
-                ggml_mul_mat(ctx0, model.mm_model_attn_q_w, q),
+                build_lin(model.mm_model_attn_q_w, q),
                 model.mm_model_attn_q_b);
             ggml_tensor * K = ggml_add(ctx0,
-                ggml_mul_mat(ctx0, model.mm_model_attn_k_w, k),
+                build_lin(model.mm_model_attn_k_w, k),
                 model.mm_model_attn_k_b);
             ggml_tensor * V = ggml_add(ctx0,
-                ggml_mul_mat(ctx0, model.mm_model_attn_v_w, v),
+                build_lin(model.mm_model_attn_v_w, v),
                 model.mm_model_attn_v_b);
 
             Q = ggml_reshape_3d(ctx0, Q, d_head, n_head, num_query);
@@ -406,7 +411,7 @@ struct vision_graph {
         embeddings = build_norm(embeddings, model.mm_model_ln_post_w, model.mm_model_ln_post_b, NORM_TYPE_NORMAL, eps, -1);
 
         // projection
-        embeddings = ggml_mul_mat(ctx0, model.mm_model_proj, embeddings);
+        embeddings = build_lin(model.mm_model_proj, embeddings);
 
         // build the graph
         ggml_build_forward_expand(gf, embeddings);
@@ -488,15 +493,15 @@ struct vision_graph {
             cb(cur, "layer_inp_normed", il);
 
             {
-                ggml_tensor * Qcur = ggml_mul_mat(ctx0, layer.q_w, cur);
+                ggml_tensor * Qcur = build_lin(layer.q_w, cur);
                 if (layer.q_b) {
                     Qcur = ggml_add(ctx0, Qcur, layer.q_b);
                 }
-                ggml_tensor * Kcur = ggml_mul_mat(ctx0, layer.k_w, cur);
+                ggml_tensor * Kcur = build_lin(layer.k_w, cur);
                 if (layer.k_b) {
                     Kcur = ggml_add(ctx0, Kcur, layer.k_b);
                 }
-                ggml_tensor * Vcur = ggml_mul_mat(ctx0, layer.v_w, cur);
+                ggml_tensor * Vcur = build_lin(layer.v_w, cur);
                 if (layer.v_b) {
                     Vcur = ggml_add(ctx0, Vcur, layer.v_b);
                 }
@@ -552,15 +557,15 @@ struct vision_graph {
             cur = ggml_get_rows(ctx0, cur, vit_merger_window_idx);
             cb(cur, "vit_merger_window_reorder", -1);
 
-            ggml_tensor * Qcur = ggml_mul_mat(ctx0, model.vit_merger_attn_q_w, cur);
+            ggml_tensor * Qcur = build_lin(model.vit_merger_attn_q_w, cur);
             if (model.vit_merger_attn_q_b) {
                 Qcur = ggml_add(ctx0, Qcur, model.vit_merger_attn_q_b);
             }
-            ggml_tensor * Kcur = ggml_mul_mat(ctx0, model.vit_merger_attn_k_w, cur);
+            ggml_tensor * Kcur = build_lin(model.vit_merger_attn_k_w, cur);
             if (model.vit_merger_attn_k_b) {
                 Kcur = ggml_add(ctx0, Kcur, model.vit_merger_attn_k_b);
             }
-            ggml_tensor * Vcur = ggml_mul_mat(ctx0, model.vit_merger_attn_v_w, cur);
+            ggml_tensor * Vcur = build_lin(model.vit_merger_attn_v_w, cur);
             if (model.vit_merger_attn_v_b) {
                 Vcur = ggml_add(ctx0, Vcur, model.vit_merger_attn_v_b);
             }
@@ -626,15 +631,15 @@ struct vision_graph {
                 cb(cur, "layer_inp_normed", il);
 
                 {
-                    ggml_tensor * Qcur = ggml_mul_mat(ctx0, layer.q_w, cur);
+                    ggml_tensor * Qcur = build_lin(layer.q_w, cur);
                     if (layer.q_b) {
                         Qcur = ggml_add(ctx0, Qcur, layer.q_b);
                     }
-                    ggml_tensor * Kcur = ggml_mul_mat(ctx0, layer.k_w, cur);
+                    ggml_tensor * Kcur = build_lin(layer.k_w, cur);
                     if (layer.k_b) {
                         Kcur = ggml_add(ctx0, Kcur, layer.k_b);
                     }
-                    ggml_tensor * Vcur = ggml_mul_mat(ctx0, layer.v_w, cur);
+                    ggml_tensor * Vcur = build_lin(layer.v_w, cur);
                     if (layer.v_b) {
                         Vcur = ggml_add(ctx0, Vcur, layer.v_b);
                     }
@@ -763,17 +768,17 @@ private:
 
             // self-attention
             {
-                ggml_tensor * Qcur = ggml_mul_mat(ctx0, layer.q_w, cur);
+                ggml_tensor * Qcur = build_lin(layer.q_w, cur);
                 if (layer.q_b) {
                     Qcur = ggml_add(ctx0, Qcur, layer.q_b);
                 }
 
-                ggml_tensor * Kcur = ggml_mul_mat(ctx0, layer.k_w, cur);
+                ggml_tensor * Kcur = build_lin(layer.k_w, cur);
                 if (layer.k_b) {
                     Kcur = ggml_add(ctx0, Kcur, layer.k_b);
                 }
 
-                ggml_tensor * Vcur = ggml_mul_mat(ctx0, layer.v_w, cur);
+                ggml_tensor * Vcur = build_lin(layer.v_w, cur);
                 if (layer.v_b) {
                     Vcur = ggml_add(ctx0, Vcur, layer.v_b);
                 }
@@ -918,6 +923,35 @@ private:
         return cur;
     }
 
+    // HTP matmul row limit (ggml-hexagon.cpp: src1 rows must be <= 1024, see the matmul support check).
+    // A linear-layer matmul whose activation has more rows is split into balanced blocks so that each
+    // block meets the limit; the blocks are matmul'd one by one and their outputs are joined back along
+    // the row dimension. The result has the same shape and values as a single ggml_mul_mat, so the
+    // downstream ops see no change.
+    static constexpr int64_t VISION_MATMUL_ROW_LIMIT = 1024;
+
+    // w: weight [k, n]; x: activation [k, rows, d2, d3]. Returns ggml_mul_mat(w, x) = [n, rows, d2, d3].
+    ggml_tensor * build_lin(ggml_tensor * w, ggml_tensor * x) const {
+        const int64_t rows = x->ne[1];
+        if (rows <= VISION_MATMUL_ROW_LIMIT) {
+            return ggml_mul_mat(ctx0, w, x);
+        }
+        const int64_t n_chunks = (rows + VISION_MATMUL_ROW_LIMIT - 1) / VISION_MATMUL_ROW_LIMIT;
+        const int64_t base     = rows / n_chunks; // balanced: the first `rem` blocks get one extra row
+        const int64_t rem      = rows % n_chunks;
+        ggml_tensor * out = nullptr;
+        int64_t r0 = 0;
+        for (int64_t c = 0; c < n_chunks; c++) {
+            const int64_t nr = base + (c < rem ? 1 : 0);
+            ggml_tensor * xc = ggml_view_4d(ctx0, x, x->ne[0], nr, x->ne[2], x->ne[3],
+                                            x->nb[1], x->nb[2], x->nb[3], r0 * x->nb[1]);
+            ggml_tensor * yc = ggml_mul_mat(ctx0, w, xc);
+            out = out ? ggml_concat(ctx0, out, yc, 1) : yc;
+            r0 += nr;
+        }
+        return out;
+    }
+
     ggml_tensor * build_ffn(
             ggml_tensor * cur,
             ggml_tensor * up,
@@ -929,7 +963,7 @@ private:
             ffn_op_type type_op,
             int il) const {
 
-        ggml_tensor * tmp = up ? ggml_mul_mat(ctx0, up, cur) : cur;
+        ggml_tensor * tmp = up ? build_lin(up, cur) : cur;
         cb(tmp, "ffn_up", il);
 
         if (up_b) {
@@ -938,7 +972,7 @@ private:
         }
 
         if (gate) {
-            cur = ggml_mul_mat(ctx0, gate, cur);
+            cur = build_lin(gate, cur);
             cb(cur, "ffn_gate", il);
 
             if (gate_b) {
@@ -986,7 +1020,7 @@ private:
         }
 
         if (down) {
-            cur = ggml_mul_mat(ctx0, down, cur);
+            cur = build_lin(down, cur);
         }
 
         if (down_b) {
@@ -1053,7 +1087,7 @@ private:
         cb(cur, "kqv_out", il);
 
         if (wo) {
-            cur = ggml_mul_mat(ctx0, wo, cur);
+            cur = build_lin(wo, cur);
         }
 
         if (wo_b) {
@@ -1480,10 +1514,31 @@ struct vision_model_loader {
                 throw std::runtime_error(string_format("%s: failed to open %s\n", __func__, fname.c_str()));
             }
 
-            // alloc memory and offload data
-            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_vision.backend);
-            ctx_vision.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_vision.ctx_data.get(), buft));
-            ggml_backend_buffer_set_usage(ctx_vision.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            // choose a buffer type for each weight, then alloc memory
+            std::vector<ggml_tensor *> weights;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx_vision.ctx_data.get()); t != nullptr;
+                 t = ggml_get_next_tensor(ctx_vision.ctx_data.get(), t)) {
+                weights.push_back(t);
+            }
+            ggml_backend_buffer_type_t buft_default = ggml_backend_get_default_buffer_type(ctx_vision.backend);
+            std::vector<ggml_backend_buffer_type_t> bufts(weights.size(), buft_default);
+            if (ctx_vision.backend != ctx_vision.backend_cpu) {
+                const int side = weight_probe_side(ctx_vision);
+                ggml_cgraph * gf = build_probe_graph(ctx_vision, side);
+                bufts = omni_select_weight_bufts(ctx_vision.backend, gf, weights);
+                ctx_vision.debug_print_tensors.clear(); // they point into the probe graph
+                ctx_vision.weight_probe_rows = side * side;
+                LOG_INF("%s: weight buffer types chosen with a %dx%d-patch (%d-row) encoder graph\n",
+                        __func__, side, side, side * side);
+            }
+            for (ggml_backend_buffer_type_t b : bufts) {
+                ctx_vision.weight_extra_buft = ctx_vision.weight_extra_buft || b != buft_default;
+            }
+            omni_log_weight_bufts(__func__, weights, bufts);
+            if (!omni_alloc_weights(ctx_vision.ctx_data.get(), weights, bufts, buft_default, ctx_vision.weight_bufs)) {
+                throw std::runtime_error(string_format("%s: failed to allocate weight buffers\n", __func__));
+            }
+
             for (auto & t : tensors_to_load) {
                 ggml_tensor * cur = ggml_get_tensor(ctx_vision.ctx_data.get(), t->name);
                 const size_t offset = tensor_offset[t->name];
@@ -1492,11 +1547,11 @@ struct vision_model_loader {
                     throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                 }
                 size_t num_bytes = ggml_nbytes(cur);
-                if (ggml_backend_buft_is_host(buft)) {
-                    // for the CPU and Metal backend, we can read directly into the tensor
+                if (ggml_backend_buffer_is_host(cur->buffer)) {
+                    // the buffer of this tensor is host memory: read directly into the tensor
                     fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                 } else {
-                    // read into a temporary buffer first, then copy to device memory
+                    // read into a temporary buffer first, then write the whole tensor to device memory once
                     read_buf.resize(num_bytes);
                     fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
                     ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
@@ -1506,6 +1561,44 @@ struct vision_model_loader {
 
             LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
         }
+    }
+
+    // Patch grid side (in patches) of the square image whose graph chooses the weight buffer types.
+    // The ViT matmuls have side * side rows.
+    // Default: image_size / patch_size + one alignment unit. get_best_resize() keeps
+    // width * height <= image_size^2, but ensure_divide() rounds each side to the nearest alignment
+    // unit, so a slice can have more patches than (image_size / patch_size)^2 (for example
+    // 24 x 43 = 1032 > 32 x 32). One more unit per side covers this rounding for normal aspect ratios.
+    // OMNI_VPM_PROBE_ROWS=<rows> overrides it: side = ceil(sqrt(rows)), rounded up to the alignment unit.
+    static int weight_probe_side(const vision_ctx & ctx_vision) {
+        const auto & hparams = ctx_vision.model.hparams;
+        const int align = is_minicpm_o_4_6(ctx_vision.model) ? 4 : 1; // same unit as get_slice_instructions()
+        int side = hparams.image_size / hparams.patch_size + align;
+        const char * env = std::getenv("OMNI_VPM_PROBE_ROWS");
+        if (env != nullptr) {
+            const int v = std::atoi(env);
+            if (v >= 1) {
+                side = (int) std::ceil(std::sqrt((double) v));
+            } else {
+                LOG_WRN("%s: ignore OMNI_VPM_PROBE_ROWS=%s (must be >= 1)\n", __func__, env);
+            }
+        }
+        return VISION_ALIGN(side, align);
+    }
+
+    // Builds the encoder graph for one square image of side x side patches.
+    // The weights are not allocated yet.
+    static ggml_cgraph * build_probe_graph(vision_ctx & ctx_vision, int side) {
+        const auto & hparams = ctx_vision.model.hparams;
+        ctx_vision.buf_compute_meta.resize(ctx_vision.max_nodes * ggml_tensor_overhead() + ggml_graph_overhead());
+
+        vision_image_f32_batch batch;
+        vision_image_f32_ptr img(vision_image_f32_init());
+        img->nx = side * hparams.patch_size;
+        img->ny = side * hparams.patch_size;
+        batch.entries.push_back(std::move(img));
+
+        return vision_image_build_graph(&ctx_vision, batch);
     }
 
     void alloc_compute_meta(vision_ctx & ctx_vision) {
@@ -2310,6 +2403,19 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
         LOG_INF("%s: batched encoding %d images of size %dx%d\n", __func__, batch_size, ref_nx, ref_ny);
     }
 
+    // the weight buffer types were chosen for weight_probe_rows matmul rows and batch 1; more rows or
+    // a batch can make the device reject the matmuls, and the scheduler then copies those weights to
+    // the CPU on each run
+    if (ctx->weight_extra_buft && !ctx->weight_rows_warned) {
+        const int n_rows = (imgs.entries[0]->nx / ctx->model.hparams.patch_size) *
+                           (imgs.entries[0]->ny / ctx->model.hparams.patch_size);
+        if (n_rows > ctx->weight_probe_rows || batch_size > 1) {
+            LOG_WRN("%s: %d matmul rows x batch %d > %d rows x batch 1 used to choose the weight buffer types (see OMNI_VPM_PROBE_ROWS)\n",
+                    __func__, n_rows, batch_size, ctx->weight_probe_rows);
+            ctx->weight_rows_warned = true;
+        }
+    }
+
     // build the inference graph
     ctx->debug_print_tensors.clear();
     ggml_backend_sched_reset(ctx->sched.get());
@@ -2534,6 +2640,9 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
     // copy the embeddings to the location passed by the user
     // for batch>1, output is contiguous: [embd * n_tokens * batch_size]
     ggml_backend_tensor_get(embeddings, vec, 0, ggml_nbytes(embeddings));
+
+    // optional dump of the encoder output (off unless OMNI_VPM_DUMP_DIR is set)
+    omni_dump_output_f32("OMNI_VPM_DUMP_DIR", "vpm", vec, embeddings);
 
     return true;
 }

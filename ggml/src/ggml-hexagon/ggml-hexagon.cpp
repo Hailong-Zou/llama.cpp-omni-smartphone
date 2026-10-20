@@ -157,6 +157,9 @@ struct ggml_hexagon_session {
     ggml_hexagon_opbatch* op_batch;
     ggml_hexagon_opqueue* op_queue;
 
+    // serializes op_batch / op_queue / dspqueue use across threads sharing this session
+    std::mutex            op_mutex;
+
     ggml_backend_buffer_type buffer_type        = {};
     ggml_backend_buffer_type repack_buffer_type = {};
 
@@ -2390,6 +2393,8 @@ void ggml_hexagon_session::allocate(int dev_id) noexcept(false) {
 }
 
 void ggml_hexagon_session::release() noexcept(true) {
+    std::lock_guard<std::mutex> lock(this->op_mutex);
+
     GGML_LOG_INFO("ggml-hex: releasing session: %s\n", this->name.c_str());
 
     int err;
@@ -3212,15 +3217,19 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         nodes.push_back(std::move(node));
     }
 
-    // Queue and execute
-    if (opt_opstage & HTP_OPSTAGE_QUEUE) {
-        for (const auto & node : nodes) {
-            sess->enqueue_op(node);
-        }
-    }
+    {
+        std::lock_guard<std::mutex> lock(sess->op_mutex);
 
-    // Wait until all pending ops complete
-    sess->flush();
+        // Queue and execute
+        if (opt_opstage & HTP_OPSTAGE_QUEUE) {
+            for (const auto & node : nodes) {
+                sess->enqueue_op(node);
+            }
+        }
+
+        // Wait until all pending ops complete
+        sess->flush();
+    }
 
     return GGML_STATUS_SUCCESS;
 }
@@ -3229,6 +3238,8 @@ static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
     HEX_VERBOSE("ggml-hex: %s synchronize\n", sess->c_name());
+
+    std::lock_guard<std::mutex> lock(sess->op_mutex);
 
     // Wait until all pending ops complete
     sess->flush();

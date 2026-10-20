@@ -6684,10 +6684,15 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                     print_with_timestamp("TTS Duplex: is_end_of_turn=true with empty embeddings, calling TTS to flush\n");
                     n_tokens_filtered = 0;
                 }
-                
+
+                auto t_tts_llm_0 = std::chrono::high_resolution_clock::now();
                 bool tts_gen_success = generate_audio_tokens_local(ctx_omni, params, merged_embeddings,
                                                 n_tokens_filtered, tts_n_embd, current_chunk_idx,
                                                 audio_tokens_out, is_end_of_turn, tts_wav_output_dir);
+                print_with_timestamp("[prof] tts-llm tokens=%d ms=%.1f\n",
+                                n_tokens_filtered,
+                                std::chrono::duration<double, std::milli>(
+                                    std::chrono::high_resolution_clock::now() - t_tts_llm_0).count());
                 
                 if (tts_gen_success) {
                     all_audio_tokens.insert(all_audio_tokens.end(), audio_tokens_out.begin(), audio_tokens_out.end());
@@ -6769,9 +6774,14 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                 int n_tokens_for_tts = 0;
                 int current_chunk_idx = chunk_idx;
                 
+                auto t_tts_llm_0 = std::chrono::high_resolution_clock::now();
                 bool tts_gen_success = generate_audio_tokens_local(ctx_omni, params, empty_embeddings,
                                                 n_tokens_for_tts, tts_n_embd, current_chunk_idx,
                                                 audio_tokens_out, true, tts_wav_output_dir);
+                print_with_timestamp("[prof] tts-llm tokens=%d ms=%.1f\n",
+                                n_tokens_for_tts,
+                                std::chrono::duration<double, std::milli>(
+                                    std::chrono::high_resolution_clock::now() - t_tts_llm_0).count());
                 
                 if (tts_gen_success) {
                     all_audio_tokens.insert(all_audio_tokens.end(), audio_tokens_out.begin(), audio_tokens_out.end());
@@ -7434,9 +7444,14 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                 // 🔧 [单双工适配] 根据 duplex_mode 选择不同的函数
                 bool tts_gen_success = false;
                 // 🔧 [与 Python 对齐] 传递 is_final_text_chunk，用于 flush buffer
+                auto t_tts_llm_0 = std::chrono::high_resolution_clock::now();
                 tts_gen_success = generate_audio_tokens_local_simplex(ctx_omni, params, merged_embeddings,
                                                 n_tokens_filtered, tts_n_embd, current_chunk_idx,
                                                 audio_tokens, tts_wav_output_dir, is_final_text_chunk);
+                print_with_timestamp("[prof] tts-llm tokens=%d ms=%.1f\n",
+                                n_tokens_filtered,
+                                std::chrono::duration<double, std::milli>(
+                                    std::chrono::high_resolution_clock::now() - t_tts_llm_0).count());
                 if (tts_gen_success) {
                     tts_success = true;
                     

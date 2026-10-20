@@ -23,6 +23,7 @@
 #include "omni.h"
 
 #include "arg.h"
+#include "log.h"
 #include "llama.h"
 #include "ggml.h"
 
@@ -106,6 +107,7 @@ struct PerfCollector {
     bool in_speak_turn      = false;
     int  cur_speak_turn_id  = -1;
     int  cur_audio_turn_id  = 0;
+    bool drain_ok           = true;   // 末尾 TTS 排空是否成功(超时=false,写入 JSON 的 drain 字段)
 };
 
 static PerfCollector g_perf;
@@ -188,7 +190,8 @@ static bool write_json_report(const std::string & path,
     fprintf(f, "    \"llm_path\": \"%s\",\n", json_escape(llm_path).c_str());
     fprintf(f, "    \"vision_backend\": \"%s\",\n", json_escape(vision_backend).c_str());
     fprintf(f, "    \"use_tts\": %s,\n", use_tts ? "true" : "false");
-    fprintf(f, "    \"media_type\": %d\n", media_type);
+    fprintf(f, "    \"media_type\": %d,\n", media_type);
+    fprintf(f, "    \"drain\": %s\n", g_perf.drain_ok ? "true" : "false");
     fprintf(f, "  },\n");
 
     // frames
@@ -231,7 +234,8 @@ static bool write_json_report(const std::string & path,
 static void duplex_perf_run(struct omni_context * ctx_omni,
                             const std::string & data_path_prefix,
                             int cnt,
-                            int stream_interval_ms) {
+                            int stream_interval_ms,
+                            int wait_frame_ms) {
     printf("\n=== Duplex perf: %d chunks, interval=%dms ===\n", cnt, stream_interval_ms);
 
     std::vector<OmniDuplexFrame> frames(cnt);
@@ -278,8 +282,10 @@ static void duplex_perf_run(struct omni_context * ctx_omni,
 
     for (int il = 0; il < cnt && !g_is_interrupted; ++il) {
         OmniDuplexFrameResult r;
-        if (!omni_duplex_wait_next_frame(ctx_omni, &r, /*timeout_ms=*/30000) || !r.ok) {
-            fprintf(stderr, "[错误] frame %d 处理失败/超时\n", il + 1);
+        // [2026-10-12] 等帧超时参数化(默认 60s):积压场景相邻帧判定间隔可近 30s,
+        // 旧的硬编码 30s 会提前断出收集循环,后帧回执不进 JSON(实测 frames 只记 23/36)
+        if (!omni_duplex_wait_next_frame(ctx_omni, &r, /*timeout_ms=*/wait_frame_ms) || !r.ok) {
+            fprintf(stderr, "[错误] frame %d 处理失败/超时(--wait-frame-ms=%d)\n", il + 1, wait_frame_ms);
             break;
         }
         (r.is_speak ? speak : listen)++;
@@ -354,6 +360,11 @@ static void show_usage(const char * prog_name) {
         "  --test <prefix> <n> 指定测试数据前缀和 chunk 数量\n"
         "                      (默认: duplex_omni_test_case 共 36 帧)\n"
         "  --stream-interval <ms>  push frame 的最小间隔 (默认 1000=模拟真实流式)\n"
+        "  --drain-idle-ms <ms>    末尾 TTS 排空的连续空闲判据 (默认 3000;CPU 上建议 60000,\n"
+        "                          声码器单块 10-18s,过短会把在计算的音频块误判为结束)\n"
+        "  --drain-max-ms <ms>     末尾 TTS 排空的总超时上限 (默认 120000;超时 JSON drain=false)\n"
+        "  --wait-frame-ms <ms>    等待单帧判定结果的超时 (默认 60000;积压时帧间隔可近 30s,\n"
+        "                          30s 会提前断出收集循环致 frames 记录不全)\n"
         "  -o <dir>            输出目录 (默认: ./tools/omni/output)\n"
         "  --out-json <path>   性能报告 JSON 路径 (默认: <out>/perf_report.json)\n"
         "  -h, --help          显示帮助\n\n"
@@ -381,6 +392,11 @@ int main(int argc, char ** argv) {
     bool use_tts = true;
     bool run_test = false;
     int  stream_interval_ms = 1000;  // 默认模拟真实 1s 流式输入
+    // 末尾 TTS 排空参数:默认值与 omni.h 的 omni_duplex_drain_tts_audio 缺省一致;
+    // CPU 上声码器单块 10-18s,默认 idle 3s 会把在算的块误判为结束,由 run_test.sh 调大
+    int  drain_idle_ms = 3000;
+    int  drain_max_ms  = 120000;
+    int  wait_frame_ms = 60000;  // 等单帧判定结果的超时(积压时帧间隔可近 30s,30s 易提前断)
     std::string test_prefix;
     int test_count = 0;
     std::string token2wav_device = "gpu";
@@ -422,6 +438,9 @@ int main(int argc, char ** argv) {
         else if (arg == "--stream-interval" && i + 1 < argc) {
             stream_interval_ms = std::atoi(argv[++i]);
         }
+        else if (arg == "--drain-idle-ms" && i + 1 < argc) { drain_idle_ms = std::atoi(argv[++i]); }
+        else if (arg == "--drain-max-ms"  && i + 1 < argc) { drain_max_ms  = std::atoi(argv[++i]); }
+        else if (arg == "--wait-frame-ms" && i + 1 < argc) { wait_frame_ms = std::atoi(argv[++i]); }
         else {
             fprintf(stderr, "Unknown argument: %s\n", arg.c_str());
             show_usage(argv[0]);
@@ -487,6 +506,11 @@ int main(int argc, char ** argv) {
 
     common_init();
 
+    // 2a:放开日志阈值到 TRACE(4),让 LLAMA_LOG_INFO 级的 "offloaded N/N layers to GPU" /
+    // "HTP* model buffer size" 等设备归属证据行落入 run.log(默认 INFO(3) 会滤掉映射成
+    // TRACE 的 llama 系输出)。只改阈值,不碰任何计算逻辑。
+    common_log_set_verbosity_thold(LOG_LEVEL_TRACE);
+
     auto ctx_omni = omni_init(&params, media_type, use_tts, tts_bin_dir,
                               /*tts_gpu_layers=*/-1, /*token2wav_device=*/token2wav_device,
                               /*duplex_mode=*/true,
@@ -525,10 +549,20 @@ int main(int argc, char ** argv) {
     duplex_perf_run(ctx_omni,
                     run_test ? test_prefix : default_prefix,
                     run_test ? test_count  : default_count,
-                    stream_interval_ms);
+                    stream_interval_ms,
+                    wait_frame_ms);
 
     // 等所有 speak 帧的 audio 落盘（audio_output_cb 也会在这期间继续触发）。
-    omni_duplex_drain_tts_audio(ctx_omni);
+    // [2026-10-12] 接住返回值:超时说明音频可能被截断,记入 g_perf.drain_ok → JSON drain 字段
+    // (此前忽略返回值,且默认 idle 3s 在 CPU 上会被在算的 10-18s 声码器块误判提前结束)。
+    {
+        std::lock_guard<std::mutex> lk(g_perf.mtx);
+        g_perf.drain_ok = omni_duplex_drain_tts_audio(ctx_omni, drain_max_ms, drain_idle_ms);
+    }
+    if (!g_perf.drain_ok) {
+        fprintf(stderr, "[perf] WARNING: TTS drain timed out (max_wait=%dms idle=%dms), "
+                        "audio may be truncated\n", drain_max_ms, drain_idle_ms);
+    }
 
     // 写报告（在 omni_free 之前，确保 audio_output_cb 已不会再被调用）。
     int sr_hint = g_perf.audio.empty() ? 24000 : g_perf.audio.front().sample_rate;

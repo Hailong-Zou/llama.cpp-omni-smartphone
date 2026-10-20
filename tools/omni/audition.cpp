@@ -218,7 +218,12 @@ struct audition_ctx {
 
     ggml_backend_t backend = nullptr;
     ggml_backend_t backend_cpu = nullptr;
-    ggml_backend_buffer_ptr buf;
+    std::vector<ggml_backend_buffer_ptr> weight_bufs; // weight buffers (one or more per buffer type)
+
+    // weight buffer type selection (see omni_select_weight_bufts)
+    int  weight_probe_rows  = 0;     // matmul rows of the graph used for the selection
+    bool weight_extra_buft  = false; // true if at least one weight uses a non-default buffer type
+    bool weight_rows_warned = false;
 
     int max_nodes = 8192;
     ggml_backend_sched_ptr sched;
@@ -1154,10 +1159,29 @@ struct audition_model_loader {
                 throw std::runtime_error(string_format("%s: failed to open %s\n", __func__, fname.c_str()));
             }
 
-            // alloc memory and offload data
-            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_audition.backend);
-            ctx_audition.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_audition.ctx_data.get(), buft));
-            ggml_backend_buffer_set_usage(ctx_audition.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            // choose a buffer type for each weight, then alloc memory
+            std::vector<ggml_tensor *> weights;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx_audition.ctx_data.get()); t != nullptr;
+                 t = ggml_get_next_tensor(ctx_audition.ctx_data.get(), t)) {
+                weights.push_back(t);
+            }
+            ggml_backend_buffer_type_t buft_default = ggml_backend_get_default_buffer_type(ctx_audition.backend);
+            std::vector<ggml_backend_buffer_type_t> bufts(weights.size(), buft_default);
+            if (ctx_audition.backend != ctx_audition.backend_cpu) {
+                const int probe_rows = weight_probe_rows(hparams);
+                ggml_cgraph * gf = build_probe_graph(ctx_audition, probe_rows);
+                bufts = omni_select_weight_bufts(ctx_audition.backend, gf, weights);
+                ctx_audition.weight_probe_rows = probe_rows;
+                LOG_INF("%s: weight buffer types chosen with a %d-row encoder graph\n", __func__, probe_rows);
+            }
+            for (ggml_backend_buffer_type_t b : bufts) {
+                ctx_audition.weight_extra_buft = ctx_audition.weight_extra_buft || b != buft_default;
+            }
+            omni_log_weight_bufts(__func__, weights, bufts);
+            if (!omni_alloc_weights(ctx_audition.ctx_data.get(), weights, bufts, buft_default, ctx_audition.weight_bufs)) {
+                throw std::runtime_error(string_format("%s: failed to allocate weight buffers\n", __func__));
+            }
+
             for (auto & t : tensors_to_load) {
                 ggml_tensor * cur = ggml_get_tensor(ctx_audition.ctx_data.get(), t->name);
                 const size_t offset = tensor_offset[t->name];
@@ -1166,11 +1190,11 @@ struct audition_model_loader {
                     throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                 }
                 size_t num_bytes = ggml_nbytes(cur);
-                if (ggml_backend_buft_is_host(buft)) {
-                    // for the CPU and Metal backend, we can read directly into the tensor
+                if (ggml_backend_buffer_is_host(cur->buffer)) {
+                    // the buffer of this tensor is host memory: read directly into the tensor
                     fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                 } else {
-                    // read into a temporary buffer first, then copy to device memory
+                    // read into a temporary buffer first, then write the whole tensor to device memory once
                     read_buf.resize(num_bytes);
                     fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
                     ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
@@ -1182,15 +1206,48 @@ struct audition_model_loader {
         }
     }
 
+    // Matmul rows (tokens per encoder call) of the graph that chooses the weight buffer types.
+    // Default: one 1 s streaming chunk = 16000 / 160 = 100 mel frames -> 50 tokens after conv2
+    // (stride 2). This is the duplex input size (see audition_audio_batch_encode: nx = 100 -> 50 tokens).
+    // OMNI_APM_PROBE_ROWS=<1..n_ctx> overrides it.
+    static int weight_probe_rows(const audition_hparams & hparams) {
+        int rows = WHISPER_SAMPLE_RATE / WHISPER_HOP_LENGTH / 2;
+        const char * env = std::getenv("OMNI_APM_PROBE_ROWS");
+        if (env != nullptr) {
+            const int v = std::atoi(env);
+            if (v >= 1 && v <= hparams.n_ctx) {
+                rows = v;
+            } else {
+                LOG_WRN("%s: ignore OMNI_APM_PROBE_ROWS=%s (valid range 1..%d)\n", __func__, env, hparams.n_ctx);
+            }
+        }
+        return rows;
+    }
+
+    // Builds the encoder graph for an input of `rows` tokens. The weights are not allocated yet.
+    static ggml_cgraph * build_probe_graph(audition_ctx & ctx_audition, int rows) {
+        ctx_audition.buf_compute_meta.resize(ctx_audition.max_nodes * ggml_tensor_overhead() + ggml_graph_overhead());
+
+        audition_audio_f32_batch batch;
+        audition_audio_f32_ptr audio(audition_audio_f32_init());
+        audio->nx = 2 * rows; // conv2 has stride 2
+        audio->ny = ctx_audition.model.hparams.n_mel_bins;
+        batch.entries.push_back(std::move(audio));
+
+        return audition_audio_build_graph(&ctx_audition, batch);
+    }
+
     void alloc_compute_meta(audition_ctx & ctx_audition) {
         const auto & hparams = ctx_audition.model.hparams;
         ctx_audition.buf_compute_meta.resize(ctx_audition.max_nodes * ggml_tensor_overhead() + ggml_graph_overhead());
 
         // create a fake batch
+        // use the same row count as the weight buffer type selection, so the reserved compute buffers
+        // match the run-time chunk size and no CPU copy of the REPACK weights is reserved
         audition_audio_f32_batch batch;
         audition_audio_f32_ptr audio(audition_audio_f32_init());
 
-        audio->nx = hparams.warmup_audio_size;
+        audio->nx = 2 * weight_probe_rows(hparams); // conv2 has stride 2
         audio->ny = hparams.n_mel_bins;
 
         batch.entries.push_back(std::move(audio));
@@ -1423,6 +1480,17 @@ bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const 
         }
     }
     
+    // the weight buffer types were chosen for weight_probe_rows matmul rows; more rows can make the
+    // device reject the matmuls, and the scheduler then copies those weights to the CPU on each run
+    if (ctx->weight_extra_buft && !ctx->weight_rows_warned) {
+        const int n_rows = (audios.entries[0]->nx + 1) / 2; // tokens after conv2 (stride 2)
+        if (n_rows > ctx->weight_probe_rows) {
+            LOG_WRN("%s: %d matmul rows > %d rows used to choose the weight buffer types (see OMNI_APM_PROBE_ROWS)\n",
+                    __func__, n_rows, ctx->weight_probe_rows);
+            ctx->weight_rows_warned = true;
+        }
+    }
+
     ggml_backend_sched_reset(ctx->sched.get());
     ggml_cgraph * gf = audition_audio_build_graph(ctx, audios);
     ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
@@ -1552,6 +1620,9 @@ bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const 
     
     // Copy output to vec
     ggml_backend_tensor_get(final_out, vec, 0, ggml_nbytes(final_out));
+
+    // optional dump of the encoder output (off unless OMNI_APM_DUMP_DIR is set)
+    omni_dump_output_f32("OMNI_APM_DUMP_DIR", "apm", vec, final_out);
 
     // sanity check (only support batch size of 1 for now)
     const int expected_n_tokens_out = audition_n_output_tokens(ctx, audios.entries[0].get());

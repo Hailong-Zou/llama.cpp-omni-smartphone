@@ -418,11 +418,17 @@ int main(int argc, char ** argv) {
     // 等待 T2W 完成所有音频生成后再停止线程
     if(ctx_omni->async && ctx_omni->use_tts) {
         std::string done_flag = std::string(ctx_omni->base_output_dir) + "/round_000/tts_wav/generation_done.flag";
+        // 上次运行的残留 flag 会让等待瞬间"完成"而提前停线程(2026-10-11 cpu_v86 事故根因),先删再等
+        remove(done_flag.c_str());
         fprintf(stderr, "Waiting for audio generation to complete...\n");
-        for (int i = 0; i < 1200; ++i) {  // 最多等 120 秒
+        bool audio_done = false;
+        for (int i = 0; i < 6000; ++i) {  // 最多等 600 秒:CPU 上 T2W 串行合成全部 wav 估算 ~288s,留一倍余量
             FILE * f = fopen(done_flag.c_str(), "r");
-            if (f) { fclose(f); fprintf(stderr, "Audio generation completed.\n"); break; }
+            if (f) { fclose(f); fprintf(stderr, "Audio generation completed.\n"); audio_done = true; break; }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!audio_done) {
+            fprintf(stderr, "WARNING: generation_done.flag not seen after 600 s, stopping threads (audio may be incomplete)\n");
         }
     }
 
@@ -433,7 +439,16 @@ int main(int argc, char ** argv) {
         if(ctx_omni->use_tts && ctx_omni->t2w_thread.joinable()) { ctx_omni->t2w_thread.join(); printf("t2w thread end\n"); }
     }
 
-    llama_perf_context_print(ctx_omni->ctx_llama);
+    // llama_perf_context_print 走 LLAMA_LOG_INFO,会被 common_log 默认阈值(LOG_LEVEL_INFO)
+    // 过滤成不可见;改为直接取数据 printf 到 stdout,保证 run.log 里有计时行供 parse.py 解析
+    {
+        const llama_perf_context_data pd = llama_perf_context(ctx_omni->ctx_llama);
+        printf("llama_print_timings:        load time = %10.2f ms\n", pd.t_load_ms);
+        printf("llama_print_timings: prompt eval time = %10.2f ms / %5d tokens\n", pd.t_p_eval_ms, pd.n_p_eval);
+        printf("llama_print_timings:        eval time = %10.2f ms / %5d runs\n", pd.t_eval_ms, pd.n_eval);
+        printf("llama_print_timings:       total time = %10.2f ms / %5d tokens\n",
+               pd.t_p_eval_ms + pd.t_eval_ms, pd.n_p_eval + pd.n_eval);
+    }
 
     omni_free(ctx_omni);
     return 0;

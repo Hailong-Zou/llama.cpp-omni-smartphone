@@ -107,8 +107,11 @@ def match_speak_audio_turns(frames, speak_turns, audio_turns):
         candidate = None
         while next_s < len(speak_turns):
             s0, _s1 = speak_turns[next_s]
-            t_push = frames[s0]["t_push_ms"]
-            if t_push <= t0:
+            # [2026-10-12] 用首帧 t_done(判定完成=TTS 实际触发时刻)而非 t_push:
+            # 积压场景下全部输入的 push 都早于任何音频产出,按 t_push 会把音频错配给
+            # 最后一轮输入(cpuduplex 实测:唯一配对 tts 延迟为 -436s,物理不可能)
+            t_done_first = frames[s0]["t_done_ms"]
+            if t_done_first <= t0:
                 if candidate is not None:
                     unmatched_speak.append(candidate)
                 candidate = next_s
