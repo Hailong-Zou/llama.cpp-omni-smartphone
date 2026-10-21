@@ -768,17 +768,23 @@ private:
 
             // self-attention
             {
-                ggml_tensor * Qcur = build_lin(layer.q_w, cur);
+                // q, k and v read one shared padded input when their weights have the same K
+                ggml_tensor * qkv_in = cur;
+                if (layer.q_w->ne[0] == layer.k_w->ne[0] && layer.q_w->ne[0] == layer.v_w->ne[0]) {
+                    qkv_in = pad_to_weight(layer.q_w, cur);
+                }
+
+                ggml_tensor * Qcur = build_lin(layer.q_w, qkv_in);
                 if (layer.q_b) {
                     Qcur = ggml_add(ctx0, Qcur, layer.q_b);
                 }
 
-                ggml_tensor * Kcur = build_lin(layer.k_w, cur);
+                ggml_tensor * Kcur = build_lin(layer.k_w, qkv_in);
                 if (layer.k_b) {
                     Kcur = ggml_add(ctx0, Kcur, layer.k_b);
                 }
 
-                ggml_tensor * Vcur = build_lin(layer.v_w, cur);
+                ggml_tensor * Vcur = build_lin(layer.v_w, qkv_in);
                 if (layer.v_b) {
                     Vcur = ggml_add(ctx0, Vcur, layer.v_b);
                 }
@@ -930,8 +936,15 @@ private:
     // downstream ops see no change.
     static constexpr int64_t VISION_MATMUL_ROW_LIMIT = 1024;
 
+    // Zero-pads x along ne[0] to the K of w when w was padded at load time (see load_tensors).
+    // The added columns meet zero weight columns, so the matmul result does not change.
+    ggml_tensor * pad_to_weight(ggml_tensor * w, ggml_tensor * x) const {
+        return w->ne[0] > x->ne[0] ? ggml_pad(ctx0, x, w->ne[0] - x->ne[0], 0, 0, 0) : x;
+    }
+
     // w: weight [k, n]; x: activation [k, rows, d2, d3]. Returns ggml_mul_mat(w, x) = [n, rows, d2, d3].
     ggml_tensor * build_lin(ggml_tensor * w, ggml_tensor * x) const {
+        x = pad_to_weight(w, x);
         const int64_t rows = x->ne[1];
         if (rows <= VISION_MATMUL_ROW_LIMIT) {
             return ggml_mul_mat(ctx0, w, x);
@@ -1505,9 +1518,58 @@ struct vision_model_loader {
                 GGML_ASSERT(false && "unknown model type");
         }
 
+        // Zero-pad the linear weights so that every encoder matmul has tile-aligned dimensions:
+        // K (ne[0]) to a multiple of 256 for quantized types and of 32 for float types, and the
+        // FFN hidden size (ne[1] of the up/gate weights and of their biases) to a multiple of 32.
+        // build_lin() zero-pads the activation to the padded K. The added rows and columns are
+        // zero, so each dot product only gets exact zero terms and the results do not change.
+        // The data tensors are not allocated yet; the file data is copied into them below.
+        {
+            auto pad_up = [](int64_t v, int64_t align) { return (v + align - 1) / align * align; };
+            auto set_shape = [](ggml_tensor * t, int64_t ne0, int64_t ne1) {
+                t->ne[0] = ne0;
+                t->ne[1] = ne1;
+                t->nb[1] = ggml_row_size(t->type, ne0);
+                for (int i = 2; i < GGML_MAX_DIMS; i++) {
+                    t->nb[i] = t->nb[i - 1] * t->ne[i - 1];
+                }
+            };
+            // k_min: width of the padded activation that feeds this weight
+            auto pad_weight = [&](ggml_tensor * w, int64_t k_min, int64_t n_align) {
+                const int64_t k_align = ggml_is_quantized(w->type) ? 256 : 32;
+                set_shape(w, pad_up(std::max(w->ne[0], k_min), k_align), pad_up(w->ne[1], n_align));
+            };
+            for (auto & layer : model.layers) {
+                pad_weight(layer.q_w, 0, 1);
+                pad_weight(layer.k_w, 0, 1);
+                pad_weight(layer.v_w, 0, 1);
+                pad_weight(layer.o_w, 0, 1);
+                pad_weight(layer.ff_up_w, 0, 32);
+                if (layer.ff_up_b) {
+                    set_shape(layer.ff_up_b, layer.ff_up_w->ne[1], 1);
+                }
+                if (layer.ff_gate_w) {
+                    pad_weight(layer.ff_gate_w, 0, 32);
+                    if (layer.ff_gate_b) {
+                        set_shape(layer.ff_gate_b, layer.ff_gate_w->ne[1], 1);
+                    }
+                }
+                pad_weight(layer.ff_down_w, layer.ff_up_w->ne[1], 1);
+            }
+            if (model.model_type == MiniCPM_o) {
+                // mm_model_proj keeps its shape: its ne[0] is the projector width (vision_n_mmproj_embd)
+                pad_weight(model.mm_model_kv_proj,  0, 1);
+                pad_weight(model.mm_model_attn_q_w, 0, 1);
+                pad_weight(model.mm_model_attn_k_w, 0, 1);
+                pad_weight(model.mm_model_attn_v_w, 0, 1);
+                pad_weight(model.mm_model_attn_o_w, 0, 1);
+            }
+        }
+
         // load data
         {
             std::vector<uint8_t> read_buf;
+            std::vector<uint8_t> pad_buf;
 
             auto fin = std::ifstream(fname, std::ios::binary);
             if (!fin) {
@@ -1547,7 +1609,18 @@ struct vision_model_loader {
                     throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                 }
                 size_t num_bytes = ggml_nbytes(cur);
-                if (ggml_backend_buffer_is_host(cur->buffer)) {
+                if (num_bytes != ggml_nbytes(t)) {
+                    // zero-padded tensor (see above): copy each file row to the start of a padded row
+                    const size_t src_row = ggml_row_size(t->type, t->ne[0]);
+                    const size_t dst_row = ggml_row_size(cur->type, cur->ne[0]);
+                    read_buf.resize(ggml_nbytes(t));
+                    fin.read(reinterpret_cast<char *>(read_buf.data()), read_buf.size());
+                    pad_buf.assign(num_bytes, 0);
+                    for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                        memcpy(pad_buf.data() + r * dst_row, read_buf.data() + r * src_row, src_row);
+                    }
+                    ggml_backend_tensor_set(cur, pad_buf.data(), 0, num_bytes);
+                } else if (ggml_backend_buffer_is_host(cur->buffer)) {
                     // the buffer of this tensor is host memory: read directly into the tensor
                     fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                 } else {
