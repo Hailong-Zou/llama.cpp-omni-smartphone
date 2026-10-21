@@ -187,7 +187,9 @@ DEFINE_CPY_RESHAPE(f16, __fp16, 2)
 // Work unit = one tile of CPY_TILE_ROWS src0 rows (i0) x one HVX vector of each row (i1).
 // The row segments are copied into the tile with HVX row copies, then each dst row segment
 // is written from one tile column. Element types are integers: the copy is bit-exact.
-#define CPY_TILE_ROWS 32
+// 16 rows keep the tile at 2 KB of stack: job 0 runs on the dspqueue callback thread, whose
+// stack size is set by the DSP firmware, not by this code.
+#define CPY_TILE_ROWS 16
 
 #define DEFINE_CPY_TRANSPOSED(NAME, ELEM_TYPE, ELEM_SIZE)                                                     \
 static void cpy_thread_##NAME##_transposed(unsigned int nth, unsigned int ith, void * data) {                 \
