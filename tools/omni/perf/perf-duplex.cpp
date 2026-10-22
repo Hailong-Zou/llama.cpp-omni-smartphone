@@ -556,10 +556,8 @@ int main(int argc, char ** argv) {
     // 等所有 speak 帧的 audio 落盘（audio_output_cb 也会在这期间继续触发）。
     // [2026-10-12] 接住返回值:超时说明音频可能被截断,记入 g_perf.drain_ok → JSON drain 字段
     // (此前忽略返回值,且默认 idle 3s 在 CPU 上会被在算的 10-18s 声码器块误判提前结束)。
-    {
-        std::lock_guard<std::mutex> lk(g_perf.mtx);
-        g_perf.drain_ok = omni_duplex_drain_tts_audio(ctx_omni, drain_max_ms, drain_idle_ms);
-    }
+    // 排空期间不得持有 g_perf.mtx:T2W 线程的 audio_output_cb 要拿这把锁。drain_ok 只在主线程读写。
+    g_perf.drain_ok = omni_duplex_drain_tts_audio(ctx_omni, drain_max_ms, drain_idle_ms);
     if (!g_perf.drain_ok) {
         fprintf(stderr, "[perf] WARNING: TTS drain timed out (max_wait=%dms idle=%dms), "
                         "audio may be truncated\n", drain_max_ms, drain_idle_ms);
