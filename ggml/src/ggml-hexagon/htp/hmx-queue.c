@@ -37,7 +37,10 @@ static inline void hmx_queue_process(struct hmx_queue *q, bool* killed) {
         if (!d->done) {
             FARF(HIGH, "hmx-queue-process: ir %u func %p data %p", ir, d->func, d->data);
 
-            enum hmx_queue_signal sig = (enum hmx_queue_signal) (unsigned int) d->func;
+            // Compare the whole pointer value. The enum is one byte wide, so converting the pointer to it
+            // kept only the low byte: a job function whose address ends in 0x00/0x01/0x02 was taken for a
+            // signal and skipped (upstream llama.cpp #25677).
+            const uintptr_t sig = (uintptr_t) d->func;
             switch (sig) {
                 case HMX_QUEUE_NOOP:    /* noop */;     break;
                 case HMX_QUEUE_KILL:    *killed = true; break;
