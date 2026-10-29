@@ -617,28 +617,27 @@ struct audition_graph {
                     ggml_tensor * V_3d = ggml_reshape_3d(ctx0, V_2d_t, n_state_head, n_head, safe_total_tokens);
                     // V_3d: [D, H, T] 其中 (d, h, t) 对应原始 V_2d[t, d + h*D]
                     
-                    // Permute to [n_head, safe_total_tokens, n_state_head] to match non-cache path
-                    V = ggml_cast(ctx0, ggml_permute(ctx0, V_3d, 1, 2, 0, 3), GGML_TYPE_F16);
-                    // V: [H, T, D]
+                    // Permute to [n_state_head, safe_total_tokens, n_head] (the flash attention V layout, as K);
+                    // the cache is already F16
+                    V = ggml_permute(ctx0, V_3d, 0, 2, 1, 3);
+                    // V: [D, T, H]
 
                 } else {
                     // KV cache not initialized, only use current K and V
                     K = ggml_permute(ctx0,
                                    ggml_cast(ctx0, Kcur, GGML_TYPE_F16),
                                    0, 2, 1, 3);
-                    
-                    V = ggml_cast(ctx0,
-                                ggml_permute(ctx0, Vcur, 1, 2, 0, 3),
-                                GGML_TYPE_F16);
+
+                    V = ggml_permute(ctx0,
+                                   ggml_cast(ctx0, Vcur, GGML_TYPE_F16),
+                                   0, 2, 1, 3);
                 }
-                
-                // Step 3: Attention computation
-                ggml_tensor * KQ = ggml_mul_mat(ctx0, K, Q);
-                ggml_tensor * KQ_soft_max = ggml_soft_max_ext(ctx0, KQ, nullptr, KQscale, 0.0f);
-                
-                ggml_tensor * KQV = ggml_mul_mat(ctx0, V, KQ_soft_max);
-                ggml_tensor * KQV_merged = ggml_permute(ctx0, KQV, 0, 2, 1, 3);
-                cur = ggml_cont_2d(ctx0, KQV_merged, n_state, n_tokens);
+
+                // Step 3: Attention computation (flash attention, K and V in F16)
+                ggml_tensor * KQV = ggml_flash_attn_ext(ctx0, Q, K, V, nullptr, KQscale, 0.0f, 0.0f);
+                ggml_flash_attn_ext_set_prec(KQV, GGML_PREC_F32);
+                // KQV: [n_state_head, n_head, n_tokens]
+                cur = ggml_reshape_2d(ctx0, KQV, n_state, n_tokens);
             }
             
             // Attention output projection

@@ -451,13 +451,13 @@ struct vision_graph {
         // ViT merger window reorder indices + block-diagonal mask
         // (mask layout follows qwen2vl: -inf except for 4x4 blocks on the diagonal,
         // so each window-major group of 4 tokens only attends to itself)
-        // TODO: when vision graph gains flash-attn support, cast mask to F16 here
-        //       (see llama.cpp tools/mtmd/models/minicpmv.cpp::clip_graph_minicpmv4_6::build)
+        // flash attention takes the mask in F16 (as llama.cpp tools/mtmd/models/minicpmv.cpp::clip_graph_minicpmv4_6::build)
         ggml_tensor * vit_merger_window_idx     = add_i32_input("vit_merger_window_idx", n_pos);
         ggml_tensor * vit_merger_inv_window_idx = add_i32_input("vit_merger_inv_window_idx", n_pos);
         ggml_tensor * vit_merger_window_mask    = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pos, n_pos);
         ggml_set_name(vit_merger_window_mask, "vit_merger_window_mask");
         ggml_set_input(vit_merger_window_mask);
+        vit_merger_window_mask = ggml_cast(ctx0, vit_merger_window_mask, GGML_TYPE_F16);
 
         // ViT merger 2x2 downsample gather indices
         ggml_tensor * vit_merger_ds_idx_0 = add_i32_input("vit_merger_ds_idx_0", n_ds);
@@ -1062,39 +1062,44 @@ private:
         ggml_build_forward_expand(gf, k_cur);
         ggml_build_forward_expand(gf, v_cur);
 
+        const int64_t d_head   = q_cur->ne[0];
+        const int64_t n_head   = q_cur->ne[1];
+        const int64_t n_tokens = q_cur->ne[2];
+        const int64_t n_batch  = q_cur->ne[3];
+
+        // zero-pad the head dim to a multiple of 64 (72 -> 128), the unit the HMX FA tiles
+        // head_dim in (upstream ggml-org/llama.cpp#26539 pads internally to the same size).
+        // Zero Q/K columns add nothing to QK^T and kq_scale keeps the real head dim;
+        // zero V columns only add output columns, which are dropped after the attention.
+        const int64_t d_attn = GGML_PAD(d_head, 64);
+        if (d_attn != d_head) {
+            q_cur = ggml_pad(ctx0, q_cur, d_attn - d_head, 0, 0, 0);
+            k_cur = ggml_pad(ctx0, k_cur, d_attn - d_head, 0, 0, 0);
+            v_cur = ggml_pad(ctx0, v_cur, d_attn - d_head, 0, 0, 0);
+        }
+
         ggml_tensor * q = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
         //cb(q, "q", il);
 
-        ggml_tensor * k = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
+        // flash attention takes K and V (and the mask) in F16
+        ggml_tensor * k = ggml_cast(ctx0, ggml_permute(ctx0, k_cur, 0, 2, 1, 3), GGML_TYPE_F16);
         //cb(k, "k", il);
 
-        ggml_tensor * v = ggml_permute(ctx0, v_cur, 1, 2, 0, 3);
-        v = ggml_cont(ctx0, v);
-        //cb(k, "v", il);
+        ggml_tensor * v = ggml_cast(ctx0, ggml_permute(ctx0, v_cur, 0, 2, 1, 3), GGML_TYPE_F16);
+        //cb(v, "v", il);
 
-        ggml_tensor * cur;
+        ggml_tensor * cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+        // cur: [d_attn, n_head, n_tokens, n_batch]
 
-        // TODO @ngxson : support flash attention
-        {
-            const auto n_tokens = q->ne[1];
-            const auto n_head   = q->ne[2];
-            const auto n_batch  = q->ne[3];
-            // const auto n_kv     = k->ne[1]; // for flash attention
-
-            ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
-            // F32 may not needed for vision encoders?
-            // ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
-
-            kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, 0.0f);
-
-            ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
-            cur = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
-            if (n_batch > 1) {
-                cur = ggml_cont(ctx0, cur);
-                cur = ggml_reshape_3d(ctx0, cur, cur->ne[0]*n_head, n_tokens, n_batch);
-            } else {
-                cur = ggml_cont_2d(ctx0, cur, cur->ne[0]*n_head, n_tokens);
-            }
+        if (d_attn != d_head) {
+            cur = ggml_view_4d(ctx0, cur, d_head, n_head, n_tokens, n_batch, cur->nb[1], cur->nb[2], cur->nb[3], 0);
+            cur = ggml_cont(ctx0, cur);
+        }
+        if (n_batch > 1) {
+            cur = ggml_reshape_3d(ctx0, cur, d_head*n_head, n_tokens, n_batch);
+        } else {
+            cur = ggml_reshape_2d(ctx0, cur, d_head*n_head, n_tokens);
         }
 
         cb(cur, "kqv_out", il);
