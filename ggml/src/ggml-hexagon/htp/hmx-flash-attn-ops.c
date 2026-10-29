@@ -44,11 +44,14 @@
 
 // Exact VTCM usage for a given (gqa_factor, DK, DV, Br, Bc) configuration.
 // g_br = hex_align_up(gqa_factor * Br, 32) replaces Br for all Q/O/S/P/D dimensions.
-// Layout: Q + O_ping + O_pong + K_dma*2 + V_dma*2 + K_tile + V_tile + S + P + D + vectors + scales
+// Layout: Q + O_ping + O_pong + K_dma*2 + V_dma*2 + K_tile + V_tile + S + P + D + vectors + scales + Q_dma
 // Mask is DMA'd into a VTCM buffer (Br rows per KV block) to avoid DDR reads in softmax.
-static size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV, size_t Br, size_t Bc, size_t n_threads) {
+// Q is DMA'd into a VTCM buffer (one Q block, in the Q type) before the conversion into Q tiles.
+static size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV, size_t Br, size_t Bc, size_t n_threads,
+                                        size_t q_elem_size) {
     const size_t g_br         = hex_align_up(gqa_factor * Br, HMX_FP16_TILE_N_ROWS);
     const size_t q_tile_size  = hex_align_up(g_br * DK * sizeof(__fp16), 4096);    // Q:  [g_br, DK]
+    const size_t q_dma_size   = hex_align_up(g_br * DK * q_elem_size, 4096);       // Q DMA: [g_br, DK] in the Q type
     const size_t o_tile_size  = hex_align_up(g_br * DV * sizeof(__fp16), 4096);    // O:  [g_br, DV] x2 ping-pong
     const size_t k_dma_size   = hex_align_up(Bc * hex_round_up(DK * sizeof(__fp16), 128), 4096);      // K DMA: [Bc, DK] x2 double-buf
     const size_t v_dma_size   = hex_align_up(Bc * hex_round_up(DV * sizeof(__fp16), 128), 4096);      // V DMA: [Bc, DV] x2 double-buf
@@ -74,7 +77,8 @@ static size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV,
            + row_vec_size * 2 * n_threads  // per-thread softmax row scratch
            + m_buf_size * 1                // mask VTCM buffer [Br rows]
            + slopes_size                   // Slopes
-           + 256 * 2;                      // HMX scales (id + qk)
+           + 256 * 2                       // HMX scales (id + qk)
+           + q_dma_size * 1;               // Q DMA buffer
 }
 
 // ============================================================================
@@ -135,7 +139,8 @@ static int hmx_fa_find_chunk_size(size_t * Br_out,
                                   size_t   qo_len,
                                   size_t   kv_len,
                                   size_t   vtcm_budget,
-                                  size_t   n_threads) {
+                                  size_t   n_threads,
+                                  size_t   q_elem_size) {
     const size_t T       = HMX_FP16_TILE_N_ROWS;  // 32
     const size_t br_unit = hmx_ceil_div(T, gqa_factor);
     // Bc must be a multiple of 64 so that n_tiles_per_bc is even.  The softmax
@@ -146,13 +151,13 @@ static int hmx_fa_find_chunk_size(size_t * Br_out,
     const size_t fp16    = sizeof(__fp16);
 
     // Approximate per-unit VTCM costs (without per-buffer alignment padding).
-    const size_t per_gbr  = (DK + 2 * DV) * fp16 + 4 * fp16;  // Q + O×2 + 4 col vectors
+    const size_t per_gbr  = (DK + 2 * DV) * fp16 + 4 * fp16 + DK * q_elem_size;  // Q + O×2 + 4 col vectors + Q DMA
     const size_t per_gbr2 = fp16;                             // D diagonal matrix
     const size_t per_bc =
         3 * (DK + DV) * fp16 + 2 * n_threads * fp16;          // K_dma×2 + V_dma×2 + K_tile + V_tile + row bufs
     const size_t per_gbr_bc = 2 * fp16;                       // S + P
 
-    const size_t overhead = 256 * 2 + 13 * 4096;
+    const size_t overhead = 256 * 2 + 14 * 4096;
 
     if (vtcm_budget <= overhead) {
         return -1;
@@ -200,7 +205,7 @@ static int hmx_fa_find_chunk_size(size_t * Br_out,
         }
 
         // Exact VTCM verification (alignment padding may push over budget)
-        while (Bc >= bc_unit && hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc, n_threads) > vtcm_budget) {
+        while (Bc >= bc_unit && hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc, n_threads, q_elem_size) > vtcm_budget) {
             Bc -= bc_unit;
         }
         if (Bc < bc_unit) {
@@ -334,6 +339,7 @@ struct hmx_fa_context {
     uint8_t *    vtcm_hmx_scales_qk;   // HMX output scales (qk_scale)
     __fp16 *     vtcm_mask_buf;        // VTCM mask buffer [Br × m_line], DMA'd per KV block
     __fp16 *     vtcm_slopes;          // ALiBi slopes [g_br]
+    __fp16 *     vtcm_q_dma;           // Q DMA fetch buffer [n_rows_g, DK] in the Q type, DMA'd per Q block
     size_t       row_buf_stride;       // HVX vectors per row buffer (Bc/64)
     size_t       mask_buf_row_stride;  // elements (__fp16) per row in mask buffer
     bool         mask_broadcast;       // true when mask->ne[2] == 1 (head-independent, single 2D DMA)
@@ -421,8 +427,9 @@ static void fa_phase_v_interleave(struct hmx_fa_context * factx,
 }
 
 // ============================================================================
-// Multi-thread Q load phase: read Q[G × neq1, DK] from DDR, convert F32→F16
-// (or deal F16 pairs), and write interleaved into vtcm_q_tiles.
+// Multi-thread Q load phase: read the Q block from vtcm_q_dma (DMA'd from DDR by
+// the caller), convert F32→F16 (or deal F16 pairs), and write interleaved into
+// vtcm_q_tiles.
 // Each thread owns a disjoint range of row pairs; writes target distinct tile
 // slots (r0 selects tile row, r1 selects intra-tile slot), so there is no
 // write conflict.  Padding fill (when n_rows_g < g_br) is done single-threaded
@@ -436,6 +443,8 @@ typedef struct {
     uint32_t                  kv_head;
     uint32_t                  ib3;
     size_t                    n_rows_g;
+    uint32_t                  n_rows_q;
+    bool                      q_transposed;
 } fa_q_load_args_t;
 
 static void fa_q_load_thread(unsigned int n, unsigned int i, void * data) {
@@ -461,6 +470,9 @@ static void fa_q_load_thread(unsigned int n, unsigned int i, void * data) {
     const uint32_t            kv_head = args->kv_head;
     const uint32_t            ib3     = args->ib3;
 
+    const uint8_t * q_dma  = (const uint8_t *) factx->vtcm_q_dma;
+    const size_t    q_elem = factx->is_q_fp32 ? sizeof(float) : sizeof(__fp16);
+
     for (size_t r = start; r < end; r += 2) {
         const bool next_row_valid = (r + 1) < n_rows_g;
 
@@ -469,11 +481,12 @@ static void fa_q_load_thread(unsigned int n, unsigned int i, void * data) {
         const size_t q_idx1 = (r + 1) / G;
         const size_t h_idx1 = (r + 1) % G;
 
-        const uint8_t * q_ptr0 = (const uint8_t *) q->data + (q_start + q_idx0) * q->nb[1] +
-                                                  (kv_head * G + h_idx0) * q->nb[2] + ib3 * q->nb[3];
-        const uint8_t * q_ptr1 = next_row_valid ? ((const uint8_t *) q->data + (q_start + q_idx1) * q->nb[1] +
-                                                  (kv_head * G + h_idx1) * q->nb[2] + ib3 * q->nb[3]) :
-                                                  NULL;
+        // Rows of DK elements in vtcm_q_dma, in the order the Q DMA wrote them
+        const size_t offset0 = args->q_transposed ? (h_idx0 * args->n_rows_q + q_idx0) : (q_idx0 * G + h_idx0);
+        const size_t offset1 = args->q_transposed ? (h_idx1 * args->n_rows_q + q_idx1) : (q_idx1 * G + h_idx1);
+
+        const uint8_t * q_ptr0 = q_dma + offset0 * DK * q_elem;
+        const uint8_t * q_ptr1 = next_row_valid ? (q_dma + offset1 * DK * q_elem) : NULL;
 
         size_t   r0       = r / HMX_FP16_TILE_N_ROWS;
         size_t   r1       = r % HMX_FP16_TILE_N_ROWS;
@@ -518,7 +531,8 @@ static void fa_phase_q_load(struct hmx_fa_context *   factx,
                             uint32_t                  ib3,
                             size_t                    n_rows_g) {
     worker_pool_context_t wp = factx->octx->ctx->worker_pool;
-    fa_q_load_args_t args = { factx, q, q_start, kv_head, ib3, n_rows_g };
+    fa_q_load_args_t args = { factx, q, q_start, kv_head, ib3, n_rows_g,
+                              (uint32_t) hex_smin(factx->Br, factx->neq1 - q_start), q->nb[1] < q->nb[2] };
     // Require >= 2 row pairs per thread so partitioning is worthwhile.
     if (factx->n_threads > 1 && n_rows_g >= (size_t) (factx->n_threads * 2)) {
         worker_pool_run_func(wp, fa_q_load_thread, &args, factx->n_threads);
@@ -1259,7 +1273,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // Compute dynamic block sizes (GQA-aware, accounting for per-thread row bufs)
     size_t       Br, Bc;
     const size_t vtcm_budget = ctx->vtcm_size;
-    if (hmx_fa_find_chunk_size(&Br, &Bc, G, DK, DV, neq1, nek1, vtcm_budget, n_threads) != 0) {
+    if (hmx_fa_find_chunk_size(&Br, &Bc, G, DK, DV, neq1, nek1, vtcm_budget, n_threads,
+                               q->type == HTP_TYPE_F32 ? sizeof(float) : sizeof(__fp16)) != 0) {
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
@@ -1343,6 +1358,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     const size_t m_line_bytes  = hex_align_up(Bc * sizeof(__fp16), 128);
     const size_t m_buf_bytes   = hex_align_up(Br * m_line_bytes, 4096);
     const size_t slopes_bytes  = hex_align_up(g_br * sizeof(__fp16), 128);
+    const size_t q_dma_bytes   = hex_align_up(g_br * DK * (factx.is_q_fp32 ? sizeof(float) : sizeof(__fp16)), 4096);
 
     uint8_t * vtcm_cur = ctx->vtcm_base;
 
@@ -1369,6 +1385,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.vtcm_mask_buf       = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, m_buf_bytes);
     factx.mask_buf_row_stride = m_line_bytes / sizeof(__fp16);
     factx.vtcm_slopes         = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, slopes_bytes);
+    factx.vtcm_q_dma          = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, q_dma_bytes);
 
     if ((size_t) (vtcm_cur - ctx->vtcm_base) > ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
@@ -1411,6 +1428,14 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // Q/O element size for Q load and O store
     const size_t qo_element_size = factx.is_q_fp32 ? sizeof(float) : sizeof(__fp16);
 
+    // Q DMA: one 2D transfer per Q block into vtcm_q_dma.  Untransposed Q (the G heads of a token
+    // are contiguous): n_q_rows rows of G * DK elements.  Transposed Q (the tokens of a head are
+    // contiguous): G rows of n_q_rows * DK elements.
+    const bool   q_transposed             = q->nb[1] < q->nb[2];
+    const size_t q_src_stride             = q_transposed ? q->nb[2] : q->nb[1];
+    const size_t q_row_bytes_untransposed = G * DK * qo_element_size;
+    const size_t q_row_bytes_trans_factor = DK * qo_element_size;
+
     // ======== HMX lock strategy ========
     // Pipeline: queue thread auto-acquires HMX lock on first push; released by suspend.
     // Fallback: main thread holds the lock (original behavior).
@@ -1439,6 +1464,15 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                 // ---- Load Q block [g_br, D] -> tiles, interleaving G heads ----
                 TIMER_START(q_load);
+                {
+                    const uint8_t * q_ptr = (const uint8_t *) q->data + q_start * q->nb[1] + (kv_head * G) * q->nb[2] +
+                                            ib3 * q->nb[3];
+                    const size_t q_row_bytes = q_transposed ? n_q_rows * q_row_bytes_trans_factor : q_row_bytes_untransposed;
+                    const size_t q_n_rows    = q_transposed ? G : n_q_rows;
+                    dma_queue_push(dma, dma_make_ptr(factx.vtcm_q_dma, q_ptr), q_row_bytes,
+                                   hex_smax(q_src_stride, q_row_bytes), q_row_bytes, q_n_rows);
+                    dma_queue_pop(dma);  // blocks until Q is loaded
+                }
                 if (n_rows_g < g_br) {
                     hvx_splat_u8_a(factx.vtcm_q_tiles, 0, q_tile_bytes);
                 }
