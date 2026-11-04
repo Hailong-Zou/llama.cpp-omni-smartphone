@@ -5782,6 +5782,7 @@ static bool generate_audio_tokens_local(
         LOG_ERR("TTS Local: prefill_with_emb_tts failed\n");
         return false;
     }
+    auto t_tts_dec_0 = std::chrono::high_resolution_clock::now();  // [prof] decode 段起点
     print_with_timestamp("TTS Local: prefill completed, n_past_tts=%d\n", n_past_tts);
     
     // 2. Create sampler for TTS with correct TTS sampling parameters
@@ -5827,6 +5828,8 @@ static bool generate_audio_tokens_local(
     const int FIRST_CHUNK_SIZE = 28;  // 首批推送阈值，减少首响时间
     bool first_chunk_pushed = false;
     std::vector<int32_t> stream_buffer;
+    int    tts_dec_steps = 0;     // [prof] sample_tts_token 调用数
+    double tts_first_ms  = -1.0;  // [prof] decode 段起点 -> 首 token 结束
     
     for (int t = 0; t < max_audio_tokens; ++t) {
         // 🔧 [差异1修复] 计算 force_no_eos
@@ -5852,6 +5855,11 @@ static bool generate_audio_tokens_local(
             force_no_eos,                          // 🔧 [差异1修复] 阻止 EOS
             is_end_of_turn                         // 🔧 [与 Python 对齐] EOS 是否加入 KV cache
         );
+        tts_dec_steps++;
+        if (tts_first_ms < 0) {
+            tts_first_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::high_resolution_clock::now() - t_tts_dec_0).count();
+        }
         
         if (sampled_token_abs == 0) {
             LOG_ERR("TTS Local: sample_tts_token failed at step %d\n", t);
@@ -5920,6 +5928,10 @@ static bool generate_audio_tokens_local(
             break;
         }
     }
+    print_with_timestamp("[prof] tts-llm decode steps=%d first_ms=%.1f ms=%.1f\n",
+                         tts_dec_steps, tts_first_ms,
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::high_resolution_clock::now() - t_tts_dec_0).count());
     // 问题：如果只推送 25 tokens，T2W buffer 从 3->28，处理后剩余 3 个 tokens
     //       这 3 个 tokens 是当前 chunk 的最后 3 个，要等到下一个 chunk 才被处理
     //       导致当前 chunk 的尾音被延迟，听起来"吞字"
@@ -9891,6 +9903,8 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     const int max_chunk_tokens       = ctx_omni->max_new_speak_tokens_per_chunk;
     bool chunk_limit_reached         = false;
     const int llm_n_embd             = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
+    double first_tok_ms              = -1.0;  // [prof] decode 起点 -> 首 token 前向结束
+    double tts_wait_ms               = 0.0;   // [prof] 等 TTS 队列空位的时间
 
     std::string response;
     for (int il = 0; il < max_tgt_len; ) {
@@ -9917,6 +9931,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             tmp = llama_loop_with_hidden_and_token(
                 ctx_omni, params, ctx_omni->ctx_sampler,
                 ctx_omni->n_past, hidden_states, sampled_token);
+            if (first_tok_ms < 0) {
+                first_tok_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - t_dec_begin).count();
+            }
 
             total_tokens_generated++;
 
@@ -10035,12 +10053,15 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             llm_out->n_embd          = llm_n_embd;
             llm_out->is_end_of_turn  = local_is_end_of_turn;
 
+            auto t_wait_0 = std::chrono::high_resolution_clock::now();
             {
                 std::unique_lock<std::mutex> lock(ctx_omni->tts_thread_info->mtx);
                 ctx_omni->tts_thread_info->cv.wait(lock, [&]{
                     return ctx_omni->tts_thread_info->queue.size()
                            < (size_t)ctx_omni->tts_thread_info->MAX_QUEUE_SIZE;
                 });
+                tts_wait_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - t_wait_0).count();
                 // duplex 模式下无论 speek_done 都推送（与老 L9796 一致）
                 ctx_omni->tts_thread_info->queue.push(llm_out);
             }
@@ -10089,9 +10110,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     auto t_dec_end = std::chrono::high_resolution_clock::now();
     double dec_ms = std::chrono::duration<double, std::milli>(t_dec_end - t_dec_begin).count();
     print_with_timestamp(
-        "[prof] llm decode n_past=%d->%d tokens=%d ms=%.1f listen=%d\n",
+        "[prof] llm decode n_past=%d->%d tokens=%d ms=%.1f listen=%d first_ms=%.1f tts_wait_ms=%.1f\n",
         n_past_dec_0, ctx_omni->n_past, ctx_omni->n_past - n_past_dec_0,
-        dec_ms, (int)ctx_omni->ended_with_listen.load());
+        dec_ms, (int)ctx_omni->ended_with_listen.load(), first_tok_ms, tts_wait_ms);
     return true;
 }
 
