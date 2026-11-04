@@ -160,6 +160,13 @@ struct ggml_hexagon_session {
     // serializes op_batch / op_queue / dspqueue use across threads sharing this session
     std::mutex            op_mutex;
 
+    // module of the current (or last) op_mutex holder, and since when it held it;
+    // op_prev_* describe the holder before the current one (written under op_mutex)
+    std::atomic<int>      op_owner{0};
+    int64_t               op_since      = 0;
+    int                   op_prev_owner = 0;
+    int64_t               op_prev_since = 0;
+
     ggml_backend_buffer_type buffer_type        = {};
     ggml_backend_buffer_type repack_buffer_type = {};
 
@@ -176,6 +183,39 @@ struct ggml_hexagon_session {
 
     void flush_pending(bool all = false);
     void flush_batch();
+};
+
+// ** per-thread timing (see ggml_hexagon_thread_stats)
+
+static thread_local int                       g_thread_module = 0;
+static thread_local ggml_hexagon_thread_stats g_thread_stats  = {};
+
+// Holds op_mutex and charges the wait to the calling thread, split by the holding module:
+// the time since the last holder before us took the lock goes to that holder, the rest to
+// the holder seen when the wait started (with three or more holders, the middle ones are
+// charged to the first one).
+struct ggml_hexagon_op_lock {
+    ggml_hexagon_session * sess;
+
+    explicit ggml_hexagon_op_lock(ggml_hexagon_session * s) : sess(s) {
+        if (!sess->op_mutex.try_lock()) {
+            const int     owner = sess->op_owner.load(std::memory_order_relaxed);
+            const int64_t t0    = ggml_time_us();
+            sess->op_mutex.lock();
+            const int64_t t1    = ggml_time_us();
+            const int64_t split = std::max(t0, sess->op_prev_since);
+            g_thread_stats.lock_wait_us[sess->op_prev_owner] += t1 - split;
+            g_thread_stats.lock_wait_us[owner]               += split - t0;
+        }
+        sess->op_owner.store(g_thread_module, std::memory_order_relaxed);
+        sess->op_since = ggml_time_us();
+    }
+
+    ~ggml_hexagon_op_lock() {
+        sess->op_prev_owner = g_thread_module;
+        sess->op_prev_since = sess->op_since;
+        sess->op_mutex.unlock();
+    }
 };
 
 // ** backend buffers
@@ -2136,7 +2176,9 @@ void ggml_hexagon_session::flush_pending(bool all) {
 
         // Read response packet from queue
         const uint32_t timeo = opt_oppoll ? 0 : DSPQUEUE_TIMEOUT;
+        const int64_t  t0    = ggml_time_us();
         int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
+        g_thread_stats.dsp_wait_us += ggml_time_us() - t0;
         if (err == AEE_EEXPIRED) {
             continue;
         }
@@ -2154,6 +2196,9 @@ void ggml_hexagon_session::flush_pending(bool all) {
             GGML_LOG_ERROR("ggml-hex: %s dspcall : dsp-rsp: %s\n", this->c_name(), status_to_str(rsp.status));
             // TODO: handle errors
         }
+
+        g_thread_stats.exec_us      += rsp.exec_usec;
+        g_thread_stats.vtcm_wait_us += rsp.vtcm_usec;
 
         op_queue->pop(rsp, dbuf);
 
@@ -3218,7 +3263,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     }
 
     {
-        std::lock_guard<std::mutex> lock(sess->op_mutex);
+        ggml_hexagon_op_lock lock(sess);
 
         // Queue and execute
         if (opt_opstage & HTP_OPSTAGE_QUEUE) {
@@ -3239,7 +3284,7 @@ static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
 
     HEX_VERBOSE("ggml-hex: %s synchronize\n", sess->c_name());
 
-    std::lock_guard<std::mutex> lock(sess->op_mutex);
+    ggml_hexagon_op_lock lock(sess);
 
     // Wait until all pending ops complete
     sess->flush();
@@ -3839,9 +3884,25 @@ static ggml_backend_dev_t ggml_backend_hexagon_reg_get_device(ggml_backend_reg_t
     return &hreg->devices[index];
 }
 
+static void ggml_backend_hexagon_set_thread_module(int module) {
+    g_thread_module = module;
+}
+
+static void ggml_backend_hexagon_get_thread_stats(ggml_hexagon_thread_stats * stats) {
+    *stats = g_thread_stats;
+}
+
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0 && opt_hostbuf) {
         ggml_backend_dev_get_extra_bufts_t fct = ggml_backend_hexagon_device_get_extra_buffers_type;
+        return (void *) fct;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_set_thread_module") == 0) {
+        ggml_backend_hexagon_set_thread_module_t fct = ggml_backend_hexagon_set_thread_module;
+        return (void *) fct;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_get_thread_stats") == 0) {
+        ggml_backend_hexagon_get_thread_stats_t fct = ggml_backend_hexagon_get_thread_stats;
         return (void *) fct;
     }
 

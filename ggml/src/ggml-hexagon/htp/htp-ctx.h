@@ -76,6 +76,7 @@ struct htp_context {
     uint32_t               vtcm_rctx;
     atomic_bool            vtcm_valid;
     atomic_bool            vtcm_needs_release;
+    uint32_t               vtcm_wait_usec; // VTCM wait not yet reported in a batch response
 
     uint64_t               max_vmem;
 

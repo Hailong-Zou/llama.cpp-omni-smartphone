@@ -11,6 +11,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-hexagon.h"
 
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
@@ -190,6 +191,70 @@ static bool read_wav_pcm16_data(const std::string & wav_path, std::vector<int16_
 // Forward declarations
 //
 void print_with_timestamp(const char* format, ...);
+
+// ==================== [prof] HTP 每线程计时 ====================
+//
+// 计数在 ggml-hexagon 里按调用线程累加（ggml_hexagon_thread_stats）；
+// 线程先登记自己是哪个模块，等 op_mutex 的时间按持锁模块分开记。
+// 没有 HTP backend 时两个函数都取不到，计数恒为 0。
+
+enum duplex_module {
+    DUPLEX_MOD_OTHER = 0,
+    DUPLEX_MOD_VPM,
+    DUPLEX_MOD_APM,
+    DUPLEX_MOD_LLM,
+    DUPLEX_MOD_TTS,
+};
+
+struct duplex_htp_fns {
+    ggml_backend_hexagon_set_thread_module_t set_module = nullptr;
+    ggml_backend_hexagon_get_thread_stats_t  get_stats  = nullptr;
+};
+
+static const duplex_htp_fns & duplex_htp() {
+    static const duplex_htp_fns fns = [] {
+        duplex_htp_fns f;
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("HTP");
+        if (reg) {
+            f.set_module = (ggml_backend_hexagon_set_thread_module_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_set_thread_module");
+            f.get_stats  = (ggml_backend_hexagon_get_thread_stats_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_get_thread_stats");
+        }
+        if (!f.set_module || !f.get_stats) {
+            LOG_WRN("%s: HTP per-thread timing functions not found; [prof] wait/work fields stay 0\n", __func__);
+        }
+        return f;
+    }();
+    return fns;
+}
+
+static void duplex_htp_set_module(duplex_module module) {
+    if (duplex_htp().set_module) {
+        duplex_htp().set_module(module);
+    }
+}
+
+static ggml_hexagon_thread_stats duplex_htp_stats() {
+    ggml_hexagon_thread_stats s = {};
+    if (duplex_htp().get_stats) {
+        duplex_htp().get_stats(&s);
+    }
+    return s;
+}
+
+// 两次快照之差（同一线程）
+static ggml_hexagon_thread_stats duplex_htp_delta(const ggml_hexagon_thread_stats & a,
+                                                  const ggml_hexagon_thread_stats & b) {
+    ggml_hexagon_thread_stats d = {};
+    for (int i = 0; i < GGML_HEXAGON_N_MODULES; ++i) {
+        d.lock_wait_us[i] = b.lock_wait_us[i] - a.lock_wait_us[i];
+    }
+    d.dsp_wait_us  = b.dsp_wait_us  - a.dsp_wait_us;
+    d.exec_us      = b.exec_us      - a.exec_us;
+    d.vtcm_wait_us = b.vtcm_wait_us - a.vtcm_wait_us;
+    return d;
+}
 
 // ==================== 特殊 Token 分类 ====================
 // 
@@ -5783,6 +5848,7 @@ static bool generate_audio_tokens_local(
         return false;
     }
     auto t_tts_dec_0 = std::chrono::high_resolution_clock::now();  // [prof] decode 段起点
+    const auto htp_tts_dec_0 = duplex_htp_stats();  // [prof] decode 段等 op_mutex / VTCM 的时间
     print_with_timestamp("TTS Local: prefill completed, n_past_tts=%d\n", n_past_tts);
     
     // 2. Create sampler for TTS with correct TTS sampling parameters
@@ -5928,10 +5994,22 @@ static bool generate_audio_tokens_local(
             break;
         }
     }
-    print_with_timestamp("[prof] tts-llm decode steps=%d first_ms=%.1f ms=%.1f\n",
-                         tts_dec_steps, tts_first_ms,
-                         std::chrono::duration<double, std::milli>(
-                             std::chrono::high_resolution_clock::now() - t_tts_dec_0).count());
+    {
+        const auto htp_tts_dec = duplex_htp_delta(htp_tts_dec_0, duplex_htp_stats());
+        // wait_<模块>_ms = 等主机侧 op_mutex，按持锁模块分开；vtcm_wait_ms = DSP 上等 VTCM（持有者未知）
+        print_with_timestamp("[prof] tts-llm decode steps=%d first_ms=%.1f ms=%.1f"
+                             " wait_vpm_ms=%.1f wait_apm_ms=%.1f wait_llm_ms=%.1f wait_tts_ms=%.1f"
+                             " wait_other_ms=%.1f vtcm_wait_ms=%.1f\n",
+                             tts_dec_steps, tts_first_ms,
+                             std::chrono::duration<double, std::milli>(
+                                 std::chrono::high_resolution_clock::now() - t_tts_dec_0).count(),
+                             htp_tts_dec.lock_wait_us[DUPLEX_MOD_VPM] / 1000.0,
+                             htp_tts_dec.lock_wait_us[DUPLEX_MOD_APM] / 1000.0,
+                             htp_tts_dec.lock_wait_us[DUPLEX_MOD_LLM] / 1000.0,
+                             htp_tts_dec.lock_wait_us[DUPLEX_MOD_TTS] / 1000.0,
+                             htp_tts_dec.lock_wait_us[DUPLEX_MOD_OTHER] / 1000.0,
+                             htp_tts_dec.vtcm_wait_us / 1000.0);
+    }
     // 问题：如果只推送 25 tokens，T2W buffer 从 3->28，处理后剩余 3 个 tokens
     //       这 3 个 tokens 是当前 chunk 的最后 3 个，要等到下一个 chunk 才被处理
     //       导致当前 chunk 的尾音被延迟，听起来"吞字"
@@ -6219,6 +6297,8 @@ static void merge_wav_files(const std::string& output_dir, int num_chunks) {
 // 3. 使用 generate_audio_tokens_local（双工版本，max_audio_tokens=26）
 // ==============================================================================
 void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *params) {
+    duplex_htp_set_module(DUPLEX_MOD_TTS);
+
     // TTS model state
     int tts_n_past = 0;
     std::vector<llama_token> audio_tokens;
@@ -9371,6 +9451,34 @@ static void duplex_stop_threads(omni_context * ctx_omni) {
     print_with_timestamp("Duplex: threads stopped & pipeline destroyed\n");
 }
 
+// [prof] 一个编码器一帧一行。wall = 任务 t0→t1；其余各项是同一线程在 t0、t1 两次快照之差：
+//   npu       = DSP 处理本模块各批的时间（DSP 侧计时）
+//   cpu       = wall − lock_wait − 主机阻塞等 DSP 回包的时间
+//   work      = npu + cpu
+//   lock_wait = 等主机侧 op_mutex；lock_<模块> 按持锁模块分开
+//   vtcm_wait = DSP 上等其他会话交出 VTCM
+//   other     = wall − work − lock_wait − vtcm_wait（回包传输与唤醒；多批流水时 npu 与 cpu 重叠，可为负）
+static void duplex_print_encoder_work(const char * name, int index, double wall_ms,
+                                      const ggml_hexagon_thread_stats & d) {
+    double lock_ms[GGML_HEXAGON_N_MODULES];
+    double lock_total_ms = 0.0;
+    for (int i = 0; i < GGML_HEXAGON_N_MODULES; ++i) {
+        lock_ms[i]     = d.lock_wait_us[i] / 1000.0;
+        lock_total_ms += lock_ms[i];
+    }
+    const double npu_ms  = d.exec_us / 1000.0;
+    const double vtcm_ms = d.vtcm_wait_us / 1000.0;
+    const double cpu_ms  = wall_ms - lock_total_ms - d.dsp_wait_us / 1000.0;
+    const double work_ms = npu_ms + cpu_ms;
+    print_with_timestamp(
+        "[prof] %s work index=%d wall=%.1fms work=%.1fms npu=%.1fms cpu=%.1fms lock_wait=%.1fms vtcm_wait=%.1fms"
+        " other=%.1fms lock_vpm=%.1fms lock_apm=%.1fms lock_llm=%.1fms lock_tts=%.1fms lock_other=%.1fms\n",
+        name, index, wall_ms, work_ms, npu_ms, cpu_ms, lock_total_ms, vtcm_ms,
+        wall_ms - work_ms - lock_total_ms - vtcm_ms,
+        lock_ms[DUPLEX_MOD_VPM], lock_ms[DUPLEX_MOD_APM], lock_ms[DUPLEX_MOD_LLM],
+        lock_ms[DUPLEX_MOD_TTS], lock_ms[DUPLEX_MOD_OTHER]);
+}
+
 // ---------------------------------------------------------------------------
 // encoder thread：从 encoder_queue 取请求，做 VPM/APM 编码，打包入 prefill_queue
 // 阶段 2：VPM 和 APM 用 std::async 真并行。
@@ -9413,10 +9521,15 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
             vision_set_max_slice_nums(ctx_omni->ctx_vision, req->max_slice_nums);
         }
 
+        // [prof] 各任务线程的 HTP 计数差（APM 在 async 线程里写，future.get() 之后才读）
+        ggml_hexagon_thread_stats vpm_htp = {}, apm_htp = {};
+
         // ---- VPM 任务 ----
         auto vpm_task = [&]() -> double {
             if (!has_img) return 0.0;
+            duplex_htp_set_module(DUPLEX_MOD_VPM);
             auto t0 = std::chrono::high_resolution_clock::now();
+            const auto s0 = duplex_htp_stats();
             if (!omni_image_embed_make_chunks_with_filename(
                     ctx_omni->ctx_vision,
                     params->cpuparams.n_threads,
@@ -9426,6 +9539,7 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
                         req->img_fname.c_str());
                 packet->vision_embed.clear();
             }
+            vpm_htp = duplex_htp_delta(s0, duplex_htp_stats());
             auto t1 = std::chrono::high_resolution_clock::now();
             return std::chrono::duration<double, std::milli>(t1 - t0).count();
         };
@@ -9433,7 +9547,9 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
         // ---- APM 任务 ----
         auto apm_task = [&]() -> double {
             if (!has_aud) return 0.0;
+            duplex_htp_set_module(DUPLEX_MOD_APM);
             auto t0 = std::chrono::high_resolution_clock::now();
+            const auto s0 = duplex_htp_stats();
             auto * audio_embeds = omni_audio_embed_make_with_filename(
                 ctx_omni->ctx_audio, params->cpuparams.n_threads, req->aud_fname);
             if (audio_embeds != nullptr && audio_embeds->n_pos > 0) {
@@ -9445,6 +9561,7 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
                 LOG_WRN("Duplex encoder: audio encode returned empty for %s\n",
                         req->aud_fname.c_str());
             }
+            apm_htp = duplex_htp_delta(s0, duplex_htp_stats());
             auto t1 = std::chrono::high_resolution_clock::now();
             return std::chrono::duration<double, std::milli>(t1 - t0).count();
         };
@@ -9468,6 +9585,12 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
             "[prof] encoder index=%d VPM=%.1fms APM=%.1fms wall=%.1fms parallel_savings=%.1fms\n",
             req->index, vpm_ms, apm_ms, enc_wall_ms,
             (vpm_ms + apm_ms) - enc_wall_ms);
+        if (has_img) {
+            duplex_print_encoder_work("vpm", req->index, vpm_ms, vpm_htp);
+        }
+        if (has_aud) {
+            duplex_print_encoder_work("apm", req->index, apm_ms, apm_htp);
+        }
 
         delete req;
 
@@ -9837,6 +9960,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     ctx_omni->stream_decode_start_time = std::chrono::high_resolution_clock::now();
     auto t_dec_begin = ctx_omni->stream_decode_start_time;
     int  n_past_dec_0 = ctx_omni->n_past;
+    const auto htp_dec_0 = duplex_htp_stats();  // [prof] 本次 decode 等 op_mutex / VTCM 的时间
 
     print_with_timestamp("Duplex decode: start, n_past=%d, n_keep=%d, n_ctx=%d\n",
                          ctx_omni->n_past, ctx_omni->n_keep, params->n_ctx);
@@ -10107,12 +10231,19 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         ctx_omni->current_turn_id++;
     }
 
+    const auto htp_dec = duplex_htp_delta(htp_dec_0, duplex_htp_stats());
     auto t_dec_end = std::chrono::high_resolution_clock::now();
     double dec_ms = std::chrono::duration<double, std::milli>(t_dec_end - t_dec_begin).count();
+    // wait_<模块>_ms = 等主机侧 op_mutex，按持锁模块分开；vtcm_wait_ms = DSP 上等 VTCM（持有者未知）
     print_with_timestamp(
-        "[prof] llm decode n_past=%d->%d tokens=%d ms=%.1f listen=%d first_ms=%.1f tts_wait_ms=%.1f\n",
+        "[prof] llm decode n_past=%d->%d tokens=%d ms=%.1f listen=%d first_ms=%.1f tts_wait_ms=%.1f"
+        " wait_vpm_ms=%.1f wait_apm_ms=%.1f wait_llm_ms=%.1f wait_tts_ms=%.1f wait_other_ms=%.1f"
+        " vtcm_wait_ms=%.1f\n",
         n_past_dec_0, ctx_omni->n_past, ctx_omni->n_past - n_past_dec_0,
-        dec_ms, (int)ctx_omni->ended_with_listen.load(), first_tok_ms, tts_wait_ms);
+        dec_ms, (int)ctx_omni->ended_with_listen.load(), first_tok_ms, tts_wait_ms,
+        htp_dec.lock_wait_us[DUPLEX_MOD_VPM] / 1000.0, htp_dec.lock_wait_us[DUPLEX_MOD_APM] / 1000.0,
+        htp_dec.lock_wait_us[DUPLEX_MOD_LLM] / 1000.0, htp_dec.lock_wait_us[DUPLEX_MOD_TTS] / 1000.0,
+        htp_dec.lock_wait_us[DUPLEX_MOD_OTHER] / 1000.0, htp_dec.vtcm_wait_us / 1000.0);
     return true;
 }
 
@@ -10135,6 +10266,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 // 并消费 1 个 packet 做 LLM prefill，然后 decode。
 // ---------------------------------------------------------------------------
 static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * params) {
+    duplex_htp_set_module(DUPLEX_MOD_LLM);
     print_with_timestamp("Duplex: llm_thread started (strict 1:1 prefill/decode)\n");
     DuplexPipeline * dup = ctx_omni->duplex;
     const int hidden_size = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));

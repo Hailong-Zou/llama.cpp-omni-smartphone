@@ -181,6 +181,8 @@ struct htp_opbatch_rsp {
     uint32_t n_bufs;     // Number of buffers
     uint32_t n_tensors;  // Number of tensors
     uint32_t n_ops;      // Number of op profile descriptors
+    uint32_t exec_usec;  // DSP time spent processing this batch
+    uint32_t vtcm_usec;  // DSP time spent waiting for VTCM before this batch
     uint32_t pad;        // unused
     // struct htp_prof_desc profs[];  -- dspqueue buf 0
 };

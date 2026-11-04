@@ -283,11 +283,13 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
 
 static void vtcm_acquire(struct htp_context * ctx) {
     if (!ctx->vtcm_valid) {
+        uint64_t t0 = HAP_perf_get_qtimer_count();
         int err = HAP_compute_res_acquire_cached(ctx->vtcm_rctx, 10000000u);
         if (err != 0) {
             FARF(ERROR, "ggml-hex: failed to acquire VTCM: 0x%08x", (unsigned)err);
             abort();
         }
+        ctx->vtcm_wait_usec += HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - t0);
 
         ctx->vtcm_needs_release = false;
         ctx->vtcm_valid = true;
@@ -819,6 +821,8 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
         // Reset poll count for valid requests
         poll_count = DSPQUEUE_POLL_COUNT;
 
+        const uint64_t t_batch = HAP_perf_get_qtimer_count();
+
         const uint32_t n_bufs = req.n_bufs;
         const uint32_t n_tens = req.n_tensors;
         const uint32_t n_ops  = req.n_ops;
@@ -881,6 +885,10 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
         rsp.n_bufs    = n_bufs;
         rsp.n_tensors = n_tens;
         rsp.n_ops     = n_ops;
+        rsp.exec_usec = HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - t_batch);
+        rsp.vtcm_usec = ctx->vtcm_wait_usec;
+
+        ctx->vtcm_wait_usec = 0;
 
         dbuf.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
 
@@ -890,6 +898,9 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
             break;
         }
     }
+
+    // a wait that no batch followed delayed nothing on the host
+    ctx->vtcm_wait_usec = 0;
 
     vtcm_release(ctx);
 }
