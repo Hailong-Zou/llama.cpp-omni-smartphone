@@ -4228,10 +4228,10 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         // 池化取 LAST，图里不建 158626 行的输出层（src/models/llama.cpp）
         tts_ctx_params.embeddings   = true;
         tts_ctx_params.pooling_type = LLAMA_POOLING_TYPE_LAST;
-        // TTS-LLM 全在 CPU 上时的线程数：OMNI_TTS_THREADS，默认 2
+        // TTS-LLM 全在 CPU 上时的线程数：OMNI_TTS_THREADS，默认 1
         if (tts_gpu_layers == 0) {
             const char * tts_threads = getenv("OMNI_TTS_THREADS");
-            tts_ctx_params.n_threads       = tts_threads ? atoi(tts_threads) : 2;
+            tts_ctx_params.n_threads       = tts_threads ? atoi(tts_threads) : 1;
             tts_ctx_params.n_threads_batch = tts_ctx_params.n_threads;
             print_with_timestamp("TTS model: CPU only, n_threads=%d\n", tts_ctx_params.n_threads);
         }
