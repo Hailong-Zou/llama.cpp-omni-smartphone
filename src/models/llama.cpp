@@ -233,12 +233,16 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
+    // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
+    // (same rule as upstream llm_graph_context::build_logits)
     if constexpr (!embed) {
-        // lm_head
-        cur = build_lora_mm(model.output, cur, model.output_s);
+        if (!cparams.embeddings || pooling_type == LLAMA_POOLING_TYPE_NONE) {
+            // lm_head
+            cur = build_lora_mm(model.output, cur, model.output_s);
 
-        cb(cur, "result_output", -1);
-        res->t_logits = cur;
+            cb(cur, "result_output", -1);
+            res->t_logits = cur;
+        }
     }
 
     ggml_build_forward_expand(gf, cur);

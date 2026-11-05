@@ -513,7 +513,7 @@ int main(int argc, char ** argv) {
     common_log_set_verbosity_thold(std::getenv("OMNI_LOG_DEBUG") && std::atoi(std::getenv("OMNI_LOG_DEBUG")) > 0 ? LOG_LEVEL_DEBUG : LOG_LEVEL_TRACE);
 
     auto ctx_omni = omni_init(&params, media_type, use_tts, tts_bin_dir,
-                              /*tts_gpu_layers=*/-1, /*token2wav_device=*/token2wav_device,
+                              /*tts_gpu_layers=*/0, /*token2wav_device=*/token2wav_device,
                               /*duplex_mode=*/true,
                               /*existing_model=*/nullptr, /*existing_ctx=*/nullptr,
                               /*base_output_dir=*/output_dir);

@@ -405,7 +405,12 @@ struct omni_context {
     // 🔧 TTS KV cache 累计位置（用于保持跨 chunk 的上下文连续性）
     // Python TTSStreamingGenerator 使用 text_start_pos 来跟踪位置
     int tts_n_past_accumulated = 0;
-    
+
+    // [prof] sample_tts_token 分项累计（ms），generate_audio_tokens_local 每段清零后写进 [prof] tts-llm decode 行
+    double tts_prof_refwd_ms  = 0.0;
+    double tts_prof_head_ms   = 0.0;
+    double tts_prof_sample_ms = 0.0;
+
     // 🔧 [关键修复] TTS 已生成的所有 audio tokens（跨 chunk 累积）
     // Python: self.all_generated_tokens 是类成员变量，跨 chunk 持续累积
     // 用于：1. RAS 重复检测（需要完整历史）2. 正确判断 audio_bos（只有第一个 token 才是）

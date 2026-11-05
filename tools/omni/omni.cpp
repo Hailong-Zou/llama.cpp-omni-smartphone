@@ -2877,7 +2877,8 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
     }
     
     // 使用 head_code 层计算 audio logits
-    const float * hidden_state = llama_get_embeddings_ith(ctx_omni->ctx_tts_llama, -1);
+    // TTS 上下文池化取 LAST：序列 0 的 embedding 就是最后一个位置的 hidden state
+    const float * hidden_state = llama_get_embeddings_seq(ctx_omni->ctx_tts_llama, 0);
     if (hidden_state == nullptr) {
         LOG_ERR("TTS simplex: failed to get hidden state\n");
         return 0;
@@ -2896,16 +2897,13 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
     std::vector<float> audio_logits(num_audio_tokens, 0.0f);
     const float * head_code_w = ctx_omni->head_code_weight;
     const int hidden_size = ctx_omni->head_code_hidden_size;
-    
+
+    // 每行用 ggml CPU 的 F32 点积（多累加器 SIMD）
+    const ggml_vec_dot_t vec_dot_f32 = ggml_get_type_traits_cpu(GGML_TYPE_F32)->vec_dot;
     for (int i = 0; i < num_audio_tokens; ++i) {
-        const float * row = head_code_w + i * hidden_size;
-        float sum = 0.0f;
-        for (int j = 0; j < hidden_size; ++j) {
-            sum += hidden_state[j] * row[j];
-        }
-        audio_logits[i] = sum;
+        vec_dot_f32(hidden_size, &audio_logits[i], 0, head_code_w + i * hidden_size, 0, hidden_state, 0, 1);
     }
-    
+
     std::mt19937* rng = get_sampler_rng(smpl);
     std::mt19937 local_rng;
     if (rng == nullptr) {
@@ -3122,22 +3120,26 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
         int condition_n_past = 0;
         
         // Re-forward the entire condition
-        if (!prefill_with_emb_tts(ctx_omni, params, 
-                                 ctx_omni->tts_condition_embeddings.data(), 
-                                 ctx_omni->tts_condition_length, 
-                                 params->n_batch, 
+        const auto t_refwd_0 = std::chrono::high_resolution_clock::now();  // [prof] refwd_ms
+        if (!prefill_with_emb_tts(ctx_omni, params,
+                                 ctx_omni->tts_condition_embeddings.data(),
+                                 ctx_omni->tts_condition_length,
+                                 params->n_batch,
                                  &condition_n_past)) {
             LOG_ERR("TTS: Failed to re-forward condition for first audio token\n");
             return 0;
         }
-        
+        ctx_omni->tts_prof_refwd_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - t_refwd_0).count();
+
         // Update n_past_tts to match the condition length
         *n_past_tts = condition_n_past;
     }
     
     // 1. 获取TTS模型的最后一个位置的hidden state
     // hidden_state shape: (hidden_size=768,)
-    const float * hidden_state = llama_get_embeddings_ith(ctx_omni->ctx_tts_llama, -1);
+    // TTS 上下文池化取 LAST：序列 0 的 embedding 就是最后一个位置的 hidden state
+    const float * hidden_state = llama_get_embeddings_seq(ctx_omni->ctx_tts_llama, 0);
     if (hidden_state == nullptr) {
         LOG_ERR("TTS: failed to get hidden state from TTS model\n");
         return 0;
@@ -3169,15 +3171,14 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
     const int hidden_size = ctx_omni->head_code_hidden_size;
     
     // ⚡ 优化：head_code_weight已转置为[6562, 768]，每行连续存储
-    // 连续内存访问，cache友好
+    // 每行用 ggml CPU 的 F32 点积（多累加器 SIMD）
+    const auto t_head_0 = std::chrono::high_resolution_clock::now();  // [prof] head_ms
+    const ggml_vec_dot_t vec_dot_f32 = ggml_get_type_traits_cpu(GGML_TYPE_F32)->vec_dot;
     for (int i = 0; i < num_audio_tokens; ++i) {
-        const float * row = head_code_w + i * hidden_size;
-        float sum = 0.0f;
-        for (int j = 0; j < hidden_size; ++j) {
-            sum += hidden_state[j] * row[j];
-        }
-        audio_logits[i] = sum;
+        vec_dot_f32(hidden_size, &audio_logits[i], 0, head_code_w + i * hidden_size, 0, hidden_state, 0, 1);
     }
+    ctx_omni->tts_prof_head_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - t_head_0).count();
     
     int eos_relative_idx = num_audio_tokens - 1;  // EOS token relative index: 6561
     
@@ -3216,7 +3217,8 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
     //   2. if not audio_bos: apply repetition_penalty (penalty=1.05, past_window=16)
     //   3. if not audio_bos: apply TopP (0.85) + TopK (25) warper (min_tokens_to_keep=3)
     //   4. softmax + multinomial
-    
+
+    const auto t_sample_0 = std::chrono::high_resolution_clock::now();  // [prof] sample_ms
     // Get RNG from sampler
     std::mt19937* rng = get_sampler_rng(smpl);
     std::mt19937 local_rng;
@@ -3319,9 +3321,11 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
     // Convert relative index to absolute token ID
     const llama_token id = audio_bos_token_id + selected_relative_idx;
     int relative_idx = selected_relative_idx;
-    
+
     common_sampler_accept(smpl, id, true);
-    
+    ctx_omni->tts_prof_sample_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - t_sample_0).count();
+
     // 🔧 [与 Python 对齐] 检测是否采样到 EOS
     int eos_relative_idx_check = num_audio_tokens - 1;  // EOS token relative index: 6561
     bool is_eos = (relative_idx == eos_relative_idx_check);
@@ -4068,7 +4072,12 @@ static struct llama_model * llama_init_tts(common_params * params, std::string m
     if (n_gpu_layers_override >= 0) {
         model_params.n_gpu_layers = n_gpu_layers_override;
     }
-    
+    // 0 层卸载：模型不带任何 GPU 设备，TTS 上下文里只有 CPU 后端（同步时也不碰 HTP 的 op_mutex）
+    static ggml_backend_dev_t no_gpu_devices[] = { nullptr };
+    if (n_gpu_layers_override == 0) {
+        model_params.devices = no_gpu_devices;
+    }
+
     llama_model * model = llama_load_model_from_file(model_path.c_str(), model_params);
     if (model == NULL) {
         LOG_ERR("%s: unable to load TTS model\n" , __func__);
@@ -4215,7 +4224,18 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         // 如果 TTS 模型需要更小的上下文窗口，可以在这里调整
         // 例如：tts_ctx_params.n_ctx = std::min(params->n_ctx, 2048); // 限制 TTS 上下文大小
         tts_ctx_params.n_ctx = params->n_ctx;  // 暂时使用相同的 n_ctx，后续可以根据需要调整
-        
+        // omni 只读最后一个位置的 hidden state，logits 由 head_code 在 omni 里算：
+        // 池化取 LAST，图里不建 158626 行的输出层（src/models/llama.cpp）
+        tts_ctx_params.embeddings   = true;
+        tts_ctx_params.pooling_type = LLAMA_POOLING_TYPE_LAST;
+        // TTS-LLM 全在 CPU 上时的线程数：OMNI_TTS_THREADS，默认 2
+        if (tts_gpu_layers == 0) {
+            const char * tts_threads = getenv("OMNI_TTS_THREADS");
+            tts_ctx_params.n_threads       = tts_threads ? atoi(tts_threads) : 2;
+            tts_ctx_params.n_threads_batch = tts_ctx_params.n_threads;
+            print_with_timestamp("TTS model: CPU only, n_threads=%d\n", tts_ctx_params.n_threads);
+        }
+
         llama_context * ctx_tts_llama = llama_new_context_with_model(tts_model, tts_ctx_params);
         if (ctx_tts_llama == NULL) {
             LOG_ERR("%s: error: failed to create the TTS llama_context\n", __func__);
@@ -5841,14 +5861,20 @@ static bool generate_audio_tokens_local(
         print_with_timestamp("TTS Local: chunk %d - keeping KV cache, n_past_tts=%d\n", chunk_idx, n_past_tts);
     }
     // 使用包含 audio_bos 的 condition 进行 prefill
-    if (!prefill_with_emb_tts(ctx_omni, params, 
+    const auto t_tts_pf_0 = std::chrono::high_resolution_clock::now();  // [prof] 条件 prefill 起点
+    if (!prefill_with_emb_tts(ctx_omni, params,
                               condition_with_bos.data(),
                               n_tokens_with_bos, params->n_batch, &n_past_tts)) {
         LOG_ERR("TTS Local: prefill_with_emb_tts failed\n");
         return false;
     }
     auto t_tts_dec_0 = std::chrono::high_resolution_clock::now();  // [prof] decode 段起点
+    const double tts_prefill_ms = std::chrono::duration<double, std::milli>(t_tts_dec_0 - t_tts_pf_0).count();
     const auto htp_tts_dec_0 = duplex_htp_stats();  // [prof] decode 段等 op_mutex / VTCM 的时间
+    // [prof] decode 段内 sample_tts_token 的分项累计（ms）
+    ctx_omni->tts_prof_refwd_ms  = 0.0;
+    ctx_omni->tts_prof_head_ms   = 0.0;
+    ctx_omni->tts_prof_sample_ms = 0.0;
     print_with_timestamp("TTS Local: prefill completed, n_past_tts=%d\n", n_past_tts);
     
     // 2. Create sampler for TTS with correct TTS sampling parameters
@@ -5997,9 +6023,12 @@ static bool generate_audio_tokens_local(
     {
         const auto htp_tts_dec = duplex_htp_delta(htp_tts_dec_0, duplex_htp_stats());
         // wait_<模块>_ms = 等主机侧 op_mutex，按持锁模块分开；vtcm_wait_ms = DSP 上等 VTCM（持有者未知）
+        // prefill_* = decode 段之前的条件 prefill；refwd_ms = 段内首 token 重做条件 prefill；
+        // head_ms = head_code 点积；sample_ms = 温度、重复惩罚、top-p/top-k 采样与 accept
         print_with_timestamp("[prof] tts-llm decode steps=%d first_ms=%.1f ms=%.1f"
                              " wait_vpm_ms=%.1f wait_apm_ms=%.1f wait_llm_ms=%.1f wait_tts_ms=%.1f"
-                             " wait_other_ms=%.1f vtcm_wait_ms=%.1f\n",
+                             " wait_other_ms=%.1f vtcm_wait_ms=%.1f"
+                             " prefill_tokens=%d prefill_ms=%.1f refwd_ms=%.1f head_ms=%.1f sample_ms=%.1f\n",
                              tts_dec_steps, tts_first_ms,
                              std::chrono::duration<double, std::milli>(
                                  std::chrono::high_resolution_clock::now() - t_tts_dec_0).count(),
@@ -6008,7 +6037,9 @@ static bool generate_audio_tokens_local(
                              htp_tts_dec.lock_wait_us[DUPLEX_MOD_LLM] / 1000.0,
                              htp_tts_dec.lock_wait_us[DUPLEX_MOD_TTS] / 1000.0,
                              htp_tts_dec.lock_wait_us[DUPLEX_MOD_OTHER] / 1000.0,
-                             htp_tts_dec.vtcm_wait_us / 1000.0);
+                             htp_tts_dec.vtcm_wait_us / 1000.0,
+                             n_tokens_with_bos, tts_prefill_ms, ctx_omni->tts_prof_refwd_ms,
+                             ctx_omni->tts_prof_head_ms, ctx_omni->tts_prof_sample_ms);
     }
     // 问题：如果只推送 25 tokens，T2W buffer 从 3->28，处理后剩余 3 个 tokens
     //       这 3 个 tokens 是当前 chunk 的最后 3 个，要等到下一个 chunk 才被处理
