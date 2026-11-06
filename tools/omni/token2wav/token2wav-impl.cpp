@@ -1799,7 +1799,8 @@ void fmFlowMatchingModelLoaderGGUF::reset() {
     path_.clear();
 }
 // 从 gguf 加载权重到后端
-bool fmFlowMatchingModelLoaderGGUF::load_from_file(const std::string & gguf_path, ggml_backend_t backend) {
+bool fmFlowMatchingModelLoaderGGUF::load_from_file(const std::string & gguf_path, ggml_backend_t backend,
+                                                   bool f16_matrix_weights) {
     reset();
     if (!backend) {
         LOG_ERROR( "fmFlowMatchingModelLoaderGGUF: backend is null\n");
@@ -1858,7 +1859,9 @@ bool fmFlowMatchingModelLoaderGGUF::load_from_file(const std::string & gguf_path
             LOG_ERROR( "fmFlowMatchingModelLoaderGGUF: missing meta tensor: %s\n", name);
             return false;
         }
-        ggml_tensor * data_tensor = ggml_dup_tensor(ctx_data_, meta_tensor);
+        ggml_tensor * data_tensor = f16_matrix_weights && ggml_n_dims(meta_tensor) >= 2
+                                        ? ggml_new_tensor(ctx_data_, GGML_TYPE_F16, GGML_MAX_DIMS, meta_tensor->ne)
+                                        : ggml_dup_tensor(ctx_data_, meta_tensor);
         ggml_set_name(data_tensor, name);
         tensors_.emplace(std::string(name), data_tensor);
         to_load.push_back(data_tensor);
@@ -1892,7 +1895,22 @@ bool fmFlowMatchingModelLoaderGGUF::load_from_file(const std::string & gguf_path
             return false;
         }
         const size_t nbytes = ggml_nbytes(t);
-        if (ggml_backend_buft_is_host(buft)) {
+        const ggml_tensor * meta_t = ggml_get_tensor(ctx_meta_, t->name);
+        if (t->type != meta_t->type) {
+            // F16 copy of a matrix weight: file data -> F32 -> F16
+            const int64_t n = ggml_nelements(t);
+            staging.resize(ggml_nbytes(meta_t));
+            fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(staging.size()));
+            std::vector<float> f32((size_t) n);
+            if (meta_t->type == GGML_TYPE_F32) {
+                std::memcpy(f32.data(), staging.data(), staging.size());
+            } else {
+                ggml_get_type_traits(meta_t->type)->to_float(staging.data(), f32.data(), n);
+            }
+            std::vector<ggml_fp16_t> f16((size_t) n);
+            ggml_fp32_to_fp16_row(f32.data(), f16.data(), n);
+            ggml_backend_tensor_set(t, f16.data(), 0, nbytes);
+        } else if (ggml_backend_buft_is_host(buft)) {
             fin.read(reinterpret_cast<char *>(t->data), static_cast<std::streamsize>(nbytes));
         } else {
             staging.resize(nbytes);
@@ -1928,8 +1946,9 @@ bool fmFlowMatchingModelLoaderGGUF::build_fused_qkv(int depth, int dim) {
     const int64_t D    = static_cast<int64_t>(dim);
     const int64_t D3   = 3 * D;
     const size_t   es  = sizeof(float);
-    const size_t   w_elems = static_cast<size_t>(D * D3);
     const size_t   b_elems = static_cast<size_t>(D3);
+    // the fused weight takes the type of the q/k/v weights (F32, or F16 when loaded with f16_matrix_weights)
+    const ggml_type wtype = get_tensor("estimator.blocks.0.attn.to_q.weight")->type;
     ggml_init_params fused_params{};
     fused_params.mem_size   = static_cast<size_t>(2 * depth + 1) * ggml_tensor_overhead();
     fused_params.mem_buffer = nullptr;
@@ -1941,7 +1960,7 @@ bool fmFlowMatchingModelLoaderGGUF::build_fused_qkv(int depth, int dim) {
     }
     fused_qkv_.assign(static_cast<size_t>(depth), fmFusedQKV{});
     for (int i = 0; i < depth; ++i) {
-        ggml_tensor * w = ggml_new_tensor_2d(ctx_fused_, GGML_TYPE_F32, D, D3);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_fused_, wtype, D, D3);
         ggml_tensor * b = ggml_new_tensor_1d(ctx_fused_, GGML_TYPE_F32, D3);
         if (!w || !b) {
             LOG_ERROR("fmFlowMatchingModelLoaderGGUF::build_fused_qkv: ggml_new_tensor_{1d,2d} failed at block %d\n", i);
@@ -1960,9 +1979,9 @@ bool fmFlowMatchingModelLoaderGGUF::build_fused_qkv(int depth, int dim) {
         return false;
     }
     ggml_backend_buffer_set_usage(buf_fused_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    std::vector<float> host_w(w_elems);
+    const size_t seg_w = ggml_row_size(wtype, D) * static_cast<size_t>(D);  // per-(q|k|v) weight slab in bytes
+    std::vector<uint8_t> host_w(3 * seg_w);
     std::vector<float> host_b(b_elems);
-    const size_t seg_w = static_cast<size_t>(D * D);  // per-(q|k|v) weight slab in floats
     for (int i = 0; i < depth; ++i) {
         const std::string prefix = "estimator.blocks." + std::to_string(i) + ".attn.";
         ggml_tensor * q_w = get_tensor(prefix + "to_q.weight");
@@ -1975,8 +1994,8 @@ bool fmFlowMatchingModelLoaderGGUF::build_fused_qkv(int depth, int dim) {
             LOG_ERROR("fmFlowMatchingModelLoaderGGUF::build_fused_qkv: missing src tensor at block %d\n", i);
             return false;
         }
-        auto shape_ok = [D](const ggml_tensor * t, int ndim_expected) {
-            if (!t || t->type != GGML_TYPE_F32) return false;
+        auto shape_ok = [D, wtype](const ggml_tensor * t, int ndim_expected) {
+            if (!t || t->type != (ndim_expected == 2 ? wtype : GGML_TYPE_F32)) return false;
             if (ndim_expected == 2) {
                 return t->ne[0] == D && t->ne[1] == D && t->ne[2] == 1 && t->ne[3] == 1;
             }
@@ -1988,15 +2007,15 @@ bool fmFlowMatchingModelLoaderGGUF::build_fused_qkv(int depth, int dim) {
                       i, (long long) D, (long long) D, (long long) D);
             return false;
         }
-        ggml_backend_tensor_get(q_w, host_w.data() + 0 * seg_w, 0, seg_w * es);
-        ggml_backend_tensor_get(k_w, host_w.data() + 1 * seg_w, 0, seg_w * es);
-        ggml_backend_tensor_get(v_w, host_w.data() + 2 * seg_w, 0, seg_w * es);
+        ggml_backend_tensor_get(q_w, host_w.data() + 0 * seg_w, 0, seg_w);
+        ggml_backend_tensor_get(k_w, host_w.data() + 1 * seg_w, 0, seg_w);
+        ggml_backend_tensor_get(v_w, host_w.data() + 2 * seg_w, 0, seg_w);
         ggml_backend_tensor_get(q_b, host_b.data() + 0 * D, 0, D * es);
         ggml_backend_tensor_get(k_b, host_b.data() + 1 * D, 0, D * es);
         ggml_backend_tensor_get(v_b, host_b.data() + 2 * D, 0, D * es);
         ggml_tensor * w = fused_qkv_[static_cast<size_t>(i)].weight;
         ggml_tensor * b = fused_qkv_[static_cast<size_t>(i)].bias;
-        ggml_backend_tensor_set(w, host_w.data(), 0, w_elems * es);
+        ggml_backend_tensor_set(w, host_w.data(), 0, host_w.size());
         ggml_backend_tensor_set(b, host_b.data(), 0, b_elems * es);
     }
     return true;
@@ -7210,11 +7229,26 @@ void flowGGUFModelLoader::reset() {
         ggml_backend_free(backend_);
         backend_ = nullptr;
     }
+    if (backend_cpu_) {
+        ggml_backend_free(backend_cpu_);
+        backend_cpu_ = nullptr;
+    }
     backend_name_.clear();
     encoder_pre_lookahead_len_ = 3;
 }
 bool flowGGUFModelLoader::init_backend(const std::string & device) {
     if (backend_) {
+        return true;
+    }
+    // A device name (e.g. "HTP3"): the DiT runs on that device through ggml_backend_sched, and the ops
+    // that the device does not support run on the CPU backend.
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name(device.c_str());
+    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        backend_      = ggml_backend_dev_init(dev, nullptr);
+        backend_cpu_  = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        backend_name_ = ggml_backend_name(backend_);
+        std::fprintf(stderr, "flowGGUFModelLoader: init_backend device=%s, sched %s + %s\n", device.c_str(),
+                     backend_name_.c_str(), ggml_backend_name(backend_cpu_));
         return true;
     }
     // Support "gpu", "gpu:0", "gpu:1", "cuda", "cuda:0", etc.
@@ -7279,21 +7313,24 @@ bool flowGGUFModelLoader::load_from_gguf(const std::string & encoder_gguf_path,
     if (!init_backend(device)) {
         return false;
     }
+    // with sched: the encoder and flow_extra weights stay F32 on the CPU, so the encoder is one CPU split;
+    // the DiT weights go to the device, with its matrix weights in F16 (the HTP mul_mat takes no F32 weights)
+    ggml_backend_t backend_enc = backend_cpu_ ? backend_cpu_ : backend_;
     encoder_weights_ = std::make_unique<upsample_encoder_v2::ueUpsampleEncoderModelLoaderGGUF>();
-    if (!encoder_weights_->load_from_file(encoder_gguf_path, backend_)) {
+    if (!encoder_weights_->load_from_file(encoder_gguf_path, backend_enc)) {
         LOG_ERROR( "flowGGUFModelLoader: failed to load encoder gguf: %s\n", encoder_gguf_path.c_str());
         reset();
         return false;
     }
     flow_matching_ = std::make_unique<flow_matching::fmFlowMatchingModelLoaderGGUF>();
-    if (!flow_matching_->load_from_file(flow_matching_gguf_path, backend_)) {
+    if (!flow_matching_->load_from_file(flow_matching_gguf_path, backend_, backend_cpu_ != nullptr)) {
         LOG_ERROR( "flowGGUFModelLoader: failed to load flow_matching gguf: %s\n",
                      flow_matching_gguf_path.c_str());
         reset();
         return false;
     }
     flow_extra_ = std::make_unique<flowExtraModelLoaderGGUF>();
-    if (!flow_extra_->load_from_file(flow_extra_gguf_path, backend_)) {
+    if (!flow_extra_->load_from_file(flow_extra_gguf_path, backend_enc)) {
         LOG_ERROR( "flowGGUFModelLoader: failed to load flow_extra gguf: %s\n", flow_extra_gguf_path.c_str());
         reset();
         return false;
@@ -7513,6 +7550,96 @@ ggml_tensor * runner_slice_time_dim1_4d(ggml_context * ctx, ggml_tensor * x, int
     ggml_tensor * v   = ggml_view_4d(ctx, x, x->ne[0], tlen, x->ne[2], x->ne[3], x->nb[1], x->nb[2], x->nb[3], off);
     return ggml_cont(ctx, v);
 }
+// Places `tensors` in one new buffer of type `buft`.
+ggml_backend_buffer_t runner_alloc_tensors(ggml_backend_buffer_type_t buft, const std::vector<ggml_tensor *> & tensors) {
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    size_t       size  = 0;
+    for (ggml_tensor * t : tensors) {
+        size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
+    }
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
+    if (!buf) {
+        return nullptr;
+    }
+    ggml_tallocr talloc = ggml_tallocr_new(buf);
+    for (ggml_tensor * t : tensors) {
+        ggml_tallocr_alloc(&talloc, t);
+    }
+    return buf;
+}
+// OMNI_T2W_SCHED_LOG (sched mode only): 1 = split summary of each graph and one line per window,
+// 2 = also one line per split
+int runner_sched_log_level() {
+    static const int level = [] {
+        const char * s = std::getenv("OMNI_T2W_SCHED_LOG");
+        return s ? std::atoi(s) : 0;
+    }();
+    return level;
+}
+// Prints how `sched` split `gf`: the split count of the scheduler, then the ops of the CPU splits, one line
+// per distinct op list with its count. The splits are rebuilt here from the backend of each node, in node
+// order and without view ops, as the scheduler cuts them.
+void runner_log_sched_splits(ggml_backend_sched_t sched, ggml_cgraph * gf, const char * tag) {
+    struct split_ops {
+        ggml_backend_t                          backend = nullptr;
+        int                                     n_nodes = 0;
+        std::vector<std::pair<std::string, int>> ops;  // op -> count, in order of first use
+    };
+    std::vector<split_ops> splits;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE ||
+            node->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, node);
+        if (splits.empty() || splits.back().backend != backend) {
+            splits.push_back({ backend, 0, {} });
+        }
+        split_ops &       s  = splits.back();
+        const std::string op = ggml_op_desc(node);
+        auto it = std::find_if(s.ops.begin(), s.ops.end(), [&](const std::pair<std::string, int> & p) { return p.first == op; });
+        if (it == s.ops.end()) {
+            s.ops.push_back({ op, 1 });
+        } else {
+            it->second++;
+        }
+        s.n_nodes++;
+    }
+    ggml_backend_t dev = ggml_backend_sched_get_backend(sched, 0);
+    ggml_backend_t cpu = ggml_backend_sched_get_backend(sched, 1);
+    int n_dev = 0;
+    std::vector<std::pair<std::string, int>> cpu_kinds;  // op list of a CPU split -> number of CPU splits
+    for (size_t k = 0; k < splits.size(); ++k) {
+        std::string ops;
+        for (const auto & p : splits[k].ops) {
+            ops += (ops.empty() ? "" : " ") + p.first + (p.second > 1 ? "x" + std::to_string(p.second) : "");
+        }
+        if (runner_sched_log_level() > 1) {
+            std::fprintf(stderr, "[t2m-sched] %s: split %zu %s nodes=%d: %s\n", tag, k, ggml_backend_name(splits[k].backend),
+                         splits[k].n_nodes, ops.c_str());
+        }
+        if (splits[k].backend == dev) {
+            n_dev++;
+            continue;
+        }
+        auto it = std::find_if(cpu_kinds.begin(), cpu_kinds.end(), [&](const std::pair<std::string, int> & p) { return p.first == ops; });
+        if (it == cpu_kinds.end()) {
+            cpu_kinds.push_back({ ops, 1 });
+        } else {
+            it->second++;
+        }
+    }
+    std::fprintf(stderr,
+                 "[t2m-sched] %s: nodes=%d splits=%d (rebuilt: %s %d, CPU %d) compute buffers: %s %.1f MiB, CPU %.1f MiB\n",
+                 tag, ggml_graph_n_nodes(gf), ggml_backend_sched_get_n_splits(sched), ggml_backend_name(dev), n_dev,
+                 (int) splits.size() - n_dev, ggml_backend_name(dev),
+                 ggml_backend_sched_get_buffer_size(sched, dev) / 1048576.0,
+                 ggml_backend_sched_get_buffer_size(sched, cpu) / 1048576.0);
+    for (const auto & p : cpu_kinds) {
+        std::fprintf(stderr, "[t2m-sched] %s: %d CPU splits run: %s\n", tag, p.second, p.first.c_str());
+    }
+}
 }  // namespace
 // 用于上下文/计算图与流式缓存张量
 // 提前定义 streamSessionEncOnly，让 reset()/reset_stream() 能引用其 clear()。
@@ -7562,7 +7689,28 @@ struct flowGGUFModelRunner::streamSession {
     int call_id_setup   = -1;
     int call_id_nonlast = -1;
     int call_id_last    = -1;
+    // sched mode (loader backend_cpu() set), used by init_from_host_caches / inference_chunk instead of galloc.
+    // One scheduler per graph: the scheduler rewrites the sources of the graph it splits, so a graph is split
+    // once and then only computed. The caches and the shared inputs live in their own buffers, so neither
+    // scheduler allocates a tensor that the other graph reads.
+    ggml_backend_sched_t  sched_nonlast = nullptr;
+    ggml_backend_sched_t  sched_last    = nullptr;
+    ggml_backend_buffer_t buf_state_dev = nullptr;  // estimator caches
+    ggml_backend_buffer_t buf_state_cpu = nullptr;  // conformer caches, token ids, speaker embedding
+    int                   n_windows     = 0;
     void clear() {
+        if (sched_nonlast) {
+            ggml_backend_sched_free(sched_nonlast);
+        }
+        if (sched_last) {
+            ggml_backend_sched_free(sched_last);
+        }
+        if (buf_state_dev) {
+            ggml_backend_buffer_free(buf_state_dev);
+        }
+        if (buf_state_cpu) {
+            ggml_backend_buffer_free(buf_state_cpu);
+        }
         if (galloc) {
             ggml_gallocr_free(galloc);
             galloc = nullptr;
@@ -7606,7 +7754,9 @@ bool flowGGUFModelRunner::load_from_gguf(const std::string & encoder_gguf_path,
 }
 void flowGGUFModelRunner::set_num_threads(int n_threads) {
     num_threads_ = n_threads > 0 ? n_threads : 1;
-    if (loader_.backend() && ggml_backend_is_cpu(loader_.backend())) {
+    if (loader_.backend_cpu()) {
+        ggml_backend_cpu_set_n_threads(loader_.backend_cpu(), num_threads_);
+    } else if (loader_.backend() && ggml_backend_is_cpu(loader_.backend())) {
         ggml_backend_cpu_set_n_threads(loader_.backend(), num_threads_);
     }
 }
@@ -7635,6 +7785,11 @@ bool flowGGUFModelRunner::setup_cache(const int32_t *       token_bt,
                                       float                 temperature,
                                       flowStreamCacheHost & cache_out) {
     cache_out.clear();
+    // this path (prompt bundle) has no sched: with a named device it would run unsupported ops on the device
+    // and abort, so it fails instead and the caller falls back to the CPU (omni.cpp, Token2Wav init)
+    if (loader_.backend_cpu()) {
+        return false;
+    }
     if (!token_bt || !mel_btc || !spk_bc || B <= 0 || T_token <= 0 || T_mel <= 0) {
         return false;
     }
@@ -7965,7 +8120,16 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
         if (disable_last_graph) {
             omni_set_cuda_disable_graph(loader_.backend(), /*disable=*/true);
         }
-        const ggml_status st = ggml_backend_graph_compute(loader_.backend(), gf);
+        ggml_backend_sched_t sched = last_chunk ? sess_->sched_last : sess_->sched_nonlast;
+        const auto           t0    = std::chrono::steady_clock::now();
+        const ggml_status    st    = sched ? ggml_backend_sched_graph_compute(sched, gf)
+                                           : ggml_backend_graph_compute(loader_.backend(), gf);
+        if (sched && runner_sched_log_level() > 0) {
+            std::fprintf(stderr, "[t2m-sched] window=%d graph=%s splits=%d compute_ms=%.1f\n", sess_->n_windows,
+                         last_chunk ? "last" : "nonlast", ggml_backend_sched_get_n_splits(sched),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        sess_->n_windows++;
         if (disable_last_graph) {
             omni_set_cuda_disable_graph(loader_.backend(), /*disable=*/false);
         }
@@ -8438,27 +8602,57 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         ggml_build_forward_expand(sess_->gf_last, cpy_est_cnn_2);
         ggml_build_forward_expand(sess_->gf_last, cpy_est_att_2);
 
-        ggml_cgraph * gf_alloc = ggml_new_graph_custom(sess_->ctx, GGML_DEFAULT_GRAPH_SIZE * 1024, false);
-        ggml_build_forward_expand(gf_alloc, sess_->out_feat_nonlast_ctb);
-        ggml_build_forward_expand(gf_alloc, cpy_conf_cnn_1);
-        ggml_build_forward_expand(gf_alloc, cpy_conf_att_1);
-        ggml_build_forward_expand(gf_alloc, cpy_est_cnn_1);
-        ggml_build_forward_expand(gf_alloc, cpy_est_att_1);
-        ggml_build_forward_expand(gf_alloc, sess_->out_feat_last_ctb);
-        ggml_build_forward_expand(gf_alloc, cpy_conf_cnn_2);
-        ggml_build_forward_expand(gf_alloc, cpy_conf_att_2);
-        ggml_build_forward_expand(gf_alloc, cpy_est_cnn_2);
-        ggml_build_forward_expand(gf_alloc, cpy_est_att_2);
+        if (loader_.backend_cpu()) {
+            sess_->buf_state_dev = runner_alloc_tensors(ggml_backend_get_default_buffer_type(loader_.backend()),
+                                                        { sess_->est_cnn_cache, sess_->est_att_cache });
+            sess_->buf_state_cpu = runner_alloc_tensors(ggml_backend_get_default_buffer_type(loader_.backend_cpu()),
+                                                        { sess_->conf_cnn_cache, sess_->conf_att_cache,
+                                                          sess_->chunk_token_ids_tb, sess_->spk_cb });
+            if (!sess_->buf_state_dev || !sess_->buf_state_cpu) {
+                sess_->clear();
+                return false;
+            }
+            // COMPUTE usage: the device reads the estimator caches as changing data (the HTP flushes its
+            // cache only for inputs in COMPUTE buffers, htp/main.c proc_op_req)
+            ggml_backend_buffer_set_usage(sess_->buf_state_dev, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+            ggml_backend_t backends[2] = { loader_.backend(), loader_.backend_cpu() };
+            ggml_cgraph *  graphs[2]   = { sess_->gf_nonlast, sess_->gf_last };
+            for (int i = 0; i < 2; ++i) {
+                // graph size = nodes + leafs; the leafs (weights, inputs) are far fewer than the nodes
+                ggml_backend_sched_t sched = ggml_backend_sched_new(
+                    backends, nullptr, 2, 2 * (size_t) ggml_graph_n_nodes(graphs[i]), false, false);
+                (i == 0 ? sess_->sched_nonlast : sess_->sched_last) = sched;
+                if (!ggml_backend_sched_alloc_graph(sched, graphs[i])) {
+                    sess_->clear();
+                    return false;
+                }
+                if (runner_sched_log_level() > 0) {
+                    runner_log_sched_splits(sched, graphs[i], i == 0 ? "nonlast" : "last");
+                }
+            }
+        } else {
+            ggml_cgraph * gf_alloc = ggml_new_graph_custom(sess_->ctx, GGML_DEFAULT_GRAPH_SIZE * 1024, false);
+            ggml_build_forward_expand(gf_alloc, sess_->out_feat_nonlast_ctb);
+            ggml_build_forward_expand(gf_alloc, cpy_conf_cnn_1);
+            ggml_build_forward_expand(gf_alloc, cpy_conf_att_1);
+            ggml_build_forward_expand(gf_alloc, cpy_est_cnn_1);
+            ggml_build_forward_expand(gf_alloc, cpy_est_att_1);
+            ggml_build_forward_expand(gf_alloc, sess_->out_feat_last_ctb);
+            ggml_build_forward_expand(gf_alloc, cpy_conf_cnn_2);
+            ggml_build_forward_expand(gf_alloc, cpy_conf_att_2);
+            ggml_build_forward_expand(gf_alloc, cpy_est_cnn_2);
+            ggml_build_forward_expand(gf_alloc, cpy_est_att_2);
 
-        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(loader_.backend());
-        sess_->galloc = ggml_gallocr_new(buft);
-        if (!sess_->galloc) {
-            sess_->clear();
-            return false;
-        }
-        if (!ggml_gallocr_alloc_graph(sess_->galloc, gf_alloc)) {
-            sess_->clear();
-            return false;
+            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(loader_.backend());
+            sess_->galloc = ggml_gallocr_new(buft);
+            if (!sess_->galloc) {
+                sess_->clear();
+                return false;
+            }
+            if (!ggml_gallocr_alloc_graph(sess_->galloc, gf_alloc)) {
+                sess_->clear();
+                return false;
+            }
         }
     }
     std::vector<float> spk_cb;
@@ -8475,7 +8669,9 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
     if (runner_backend_is_device(loader_.backend())) {
         ggml_backend_synchronize(loader_.backend());
     }
-    if (runner_backend_is_device(loader_.backend())) {
+    // warmup on a single device backend; with sched (HTP buffers not host, GGML_HEXAGON_HOSTBUF=0) it would
+    // run the graph on the device alone
+    if (runner_backend_is_device(loader_.backend()) && !sess_->sched_nonlast) {
         const int32_t        pad_token = 4218;
         std::vector<int32_t> token_tb((size_t) T_chunk_token * (size_t) B, pad_token);
         backend_tensor_set(loader_.backend(), sess_->chunk_token_ids_tb, token_tb.data(),

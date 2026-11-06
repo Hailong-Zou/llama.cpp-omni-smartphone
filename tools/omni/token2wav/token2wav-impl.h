@@ -540,7 +540,8 @@ class fmFlowMatchingModelLoaderGGUF {
     ~fmFlowMatchingModelLoaderGGUF();
     fmFlowMatchingModelLoaderGGUF(const fmFlowMatchingModelLoaderGGUF &)             = delete;
     fmFlowMatchingModelLoaderGGUF & operator=(const fmFlowMatchingModelLoaderGGUF &) = delete;
-    bool load_from_file(const std::string & gguf_path, ggml_backend_t backend);
+    // f16_matrix_weights: store the tensors with 2 or more dims (linear weights, conv kernels) as F16
+    bool load_from_file(const std::string & gguf_path, ggml_backend_t backend, bool f16_matrix_weights = false);
     ggml_tensor * get_tensor(const std::string & name) const;
     ggml_context * ctx_meta() const { return ctx_meta_; }
     ggml_context * ctx_data() const { return ctx_data_; }
@@ -1595,6 +1596,9 @@ class flowGGUFModelLoader {
     std::shared_ptr<flow_matching::fmCausalConditionalCFM> decoder() const { return decoder_; }
     std::shared_ptr<flowCausalMaskedDiffWithXvec> model() const { return flow_; }
     ggml_backend_t backend() const { return backend_; }
+    // set when the device is chosen by name (e.g. "HTP3"): the graphs then run through ggml_backend_sched
+    // on backend() and this CPU backend
+    ggml_backend_t backend_cpu() const { return backend_cpu_; }
     const std::string & backend_name() const { return backend_name_; }
     const flowExtraModelLoaderGGUF * flow_extra_weights() const { return flow_extra_.get(); }
     const flow_matching::fmFlowMatchingModelLoaderGGUF * flow_matching_weights() const { return flow_matching_.get(); }
@@ -1606,7 +1610,8 @@ class flowGGUFModelLoader {
     bool init_backend(const std::string & device);
     bool bind_all();
   private:
-    ggml_backend_t backend_ = nullptr;
+    ggml_backend_t backend_     = nullptr;
+    ggml_backend_t backend_cpu_ = nullptr;
     std::string    backend_name_;
     std::unique_ptr<flowExtraModelLoaderGGUF>                          flow_extra_;
     std::unique_ptr<flow_matching::fmFlowMatchingModelLoaderGGUF>          flow_matching_;
