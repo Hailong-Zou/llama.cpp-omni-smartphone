@@ -144,13 +144,9 @@ ggml_tensor * flow_build_l2_normalize_cb(ggml_context * ctx, ggml_tensor * x_cb,
     const int64_t B = x_cb->ne[1];
     ggml_tensor * sq     = ggml_sqr(ctx, x_cb);
     ggml_tensor * sum_1b = ggml_sum_rows(ctx, sq);
-    ggml_tensor * eps_1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-    if (!ggml_get_no_alloc(ctx)) {
-        *static_cast<float *>(eps_1->data) = eps;
-    }
-    ggml_tensor * eps_11   = ggml_reshape_2d(ctx, eps_1, 1, 1);
-    ggml_tensor * eps_1b   = ggml_repeat(ctx, eps_11, sum_1b);
-    ggml_tensor * denom_1b = ggml_sqrt(ctx, ggml_add(ctx, sum_1b, eps_1b));
+    // + eps through the op parameters: the graphs are built in no_alloc contexts, where a constant tensor
+    // never gets its value
+    ggml_tensor * denom_1b = ggml_sqrt(ctx, ggml_scale_bias(ctx, sum_1b, 1.0f, eps));
     ggml_tensor * denom_cb = ggml_repeat(ctx, denom_1b, x_cb);
     ggml_tensor * y        = ggml_div(ctx, x_cb, denom_cb);
     return ggml_cont(ctx, y);
