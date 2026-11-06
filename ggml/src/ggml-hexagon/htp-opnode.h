@@ -70,8 +70,10 @@ struct htp_opnode {
             return false;
         };
 
+        // inputs stay positional (the DSP reads src[i]): a tensor used twice, as in sub(x, x) or concat(x, x),
+        // is added twice; add_tensor() gives both the same tensor index
         auto add_input = [&](const ggml_tensor * t) {
-            if (t && !contains(outputs, t) && !contains(inputs, t)) {
+            if (t && !contains(outputs, t)) {
                 inputs.push_back(t);
             }
         };

@@ -229,17 +229,19 @@ static void concat_generic(unsigned int nth, unsigned int ith, void * data) {
         else if (dim == 2) idx_dim = i2;
         else if (dim == 3) idx_dim = i3;
 
-        const struct htp_tensor * src = (idx_dim < src0->ne[dim]) ? src0 : src1;
+        // pick the half by index, not by pointer: src0 and src1 are the same tensor in concat(x, x)
+        const bool in1 = idx_dim >= src0->ne[dim];
+        const struct htp_tensor * src = in1 ? src1 : src0;
 
         uint32_t s0 = i0;
         uint32_t s1 = i1;
         uint32_t s2 = i2;
         uint32_t s3 = i3;
 
-        if (dim == 0 && src == src1) s0 -= src0->ne[0];
-        if (dim == 1 && src == src1) s1 -= src0->ne[1];
-        if (dim == 2 && src == src1) s2 -= src0->ne[2];
-        if (dim == 3 && src == src1) s3 -= src0->ne[3];
+        if (dim == 0 && in1) s0 -= src0->ne[0];
+        if (dim == 1 && in1) s1 -= src0->ne[1];
+        if (dim == 2 && in1) s2 -= src0->ne[2];
+        if (dim == 3 && in1) s3 -= src0->ne[3];
 
         uint8_t * src_ptr = (uint8_t *)src->data + s3 * src->nb[3] + s2 * src->nb[2] + s1 * src->nb[1] + s0 * src->nb[0];
 

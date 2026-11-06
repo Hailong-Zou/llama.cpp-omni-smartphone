@@ -787,7 +787,10 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
 
     int err;
 
-    uint32_t poll_count = DSPQUEUE_POLL_COUNT;
+    uint32_t poll_count;
+
+process:
+    poll_count = DSPQUEUE_POLL_COUNT;
 
     vtcm_acquire(ctx);
 
@@ -902,5 +905,18 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
     // a wait that no batch followed delayed nothing on the host
     ctx->vtcm_wait_usec = 0;
 
+    const bool yielded = ctx->vtcm_needs_release;
+
     vtcm_release(ctx);
+
+    // A yield of VTCM to another session (vtcm_needs_release) can leave requests in the queue, for example
+    // the second batch of a graph with more ops than one batch holds. This callback runs only when a new
+    // packet arrives, so nothing would read them and the host would wait forever: take VTCM again (after
+    // the other session) and continue.
+    if (yielded) {
+        uint32_t p_flags, p_n_bufs, p_size;
+        if (dspqueue_peek_noblock(queue, &p_flags, &p_n_bufs, &p_size) == 0) {
+            goto process;
+        }
+    }
 }
