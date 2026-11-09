@@ -13,6 +13,9 @@ struct htp_concat_context {
     struct htp_ops_context * octx;
     uint32_t dim;
     uint32_t nrows_per_thread;
+    uint32_t outer;  // concat_contig: dst rows
+    uint32_t row0;   // concat_contig: bytes of src0 in a dst row
+    uint32_t row1;   // concat_contig: bytes of src1 in a dst row
     struct fastdiv_values div_ne0;
     struct fastdiv_values div_ne1;
     struct fastdiv_values div_ne2;
@@ -152,11 +155,60 @@ static void concat_2d_f16_transposed(unsigned int nth, unsigned int ith, void * 
     }
 }
 
-// dim 1, and src0, src1 and dst each have contiguous rows inside every (dim0, dim1) slab
-// (nb[0] == type size, nb[1] == ne[0] * type size). Every dst slab is then the src0 slab bytes
-// followed by the src1 slab bytes. Each thread copies dst rows [start_i, end_i) of every slab:
-// the rows below src0->ne[1] in one block from src0, the rest in one block from src1.
-static void concat_dim1_contig(unsigned int nth, unsigned int ith, void * data) {
+// Copies n bytes with HVX. A long run goes in blocks, and the next block is prefetched into L2 while one is copied.
+static inline void concat_copy(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+    const uint32_t blk = 16384;
+    for (; n > blk; n -= blk, dst += blk, src += blk) {
+        hex_l2fetch(src + blk, MIN(n - blk, blk), blk, 1);
+        hvx_copy_uu(dst, src, blk, 1);
+    }
+    hvx_copy_uu(dst, src, n, 1);
+}
+
+// src0, src1 and dst contiguous: a concat along any dim is a 2D copy. dst is `outer` rows (the dims above dim), each
+// a src0 row (row0 bytes) followed by a src1 row (row1 bytes). Each thread copies an equal byte range of dst, so both
+// many short rows and a few long rows spread over all threads.
+static void concat_contig(unsigned int nth, unsigned int ith, void * data) {
+    struct htp_concat_context * cctx = (struct htp_concat_context *) data;
+    struct htp_ops_context * octx = cctx->octx;
+
+    const uint8_t * s0 = (const uint8_t *) octx->src[0]->data;
+    const uint8_t * s1 = (const uint8_t *) octx->src[1]->data;
+    uint8_t *       d  = (uint8_t *) octx->dst->data;
+
+    const uint32_t row0  = cctx->row0;
+    const uint32_t row1  = cctx->row1;
+    const uint32_t row   = row0 + row1;
+    const uint32_t total = cctx->outer * row;
+    const uint32_t chunk = hex_round_up((total + nth - 1) / nth, VLEN);
+
+    uint32_t       pos = MIN(ith * chunk, total);
+    const uint32_t end = MIN(pos + chunk, total);
+    uint32_t       r   = pos / row;
+    uint32_t       o   = pos - r * row;
+
+    while (pos < end) {
+        uint32_t n;
+        if (o < row0) {
+            n = MIN(row0 - o, end - pos);
+            concat_copy(d + pos, s0 + r * row0 + o, n);
+        } else {
+            n = MIN(row - o, end - pos);
+            concat_copy(d + pos, s1 + r * row1 + (o - row0), n);
+        }
+        pos += n;
+        o   += n;
+        if (o == row) {
+            o = 0;
+            r++;
+        }
+    }
+}
+
+// dim 0 of src0, src1 and dst contiguous (nb[0] == type size), the other dims strided. Each thread copies a range of
+// dst rows (i1, i2, i3). For dim 0 a dst row is a src0 row followed by a src1 row; for the other dims it is one row
+// of src0 or src1.
+static void concat_rows(unsigned int nth, unsigned int ith, void * data) {
     struct htp_concat_context * cctx = (struct htp_concat_context *) data;
     struct htp_ops_context * octx = cctx->octx;
 
@@ -164,28 +216,41 @@ static void concat_dim1_contig(unsigned int nth, unsigned int ith, void * data) 
     const struct htp_tensor * src1 = octx->src[1];
     const struct htp_tensor * dst  = octx->dst;
 
-    const uint32_t type_size = (dst->type == HTP_TYPE_F32 || dst->type == HTP_TYPE_I32) ? 4 : 2;
+    const uint32_t dim       = cctx->dim;
+    const uint32_t type_size = dst->nb[0];
+    const uint32_t ne1       = dst->ne[1];
+    const uint32_t ne2       = dst->ne[2];
+    const uint32_t nrows     = ne1 * ne2 * dst->ne[3];
 
-    const uint32_t ne0      = dst->ne[0];
-    const uint32_t src0_ne1 = src0->ne[1];
+    const uint32_t r0 = MIN(ith * cctx->nrows_per_thread, nrows);
+    const uint32_t r1 = MIN(r0 + cctx->nrows_per_thread, nrows);
+    if (r0 >= r1) return;
 
-    const uint32_t start_i = ith * cctx->nrows_per_thread;
-    const uint32_t end_i   = MIN(start_i + cctx->nrows_per_thread, dst->ne[1]);
-    if (start_i >= end_i) return;
+    const uint32_t n0 = src0->ne[0] * type_size;
+    const uint32_t n1 = src1->ne[0] * type_size;
 
-    for (uint32_t i3 = 0; i3 < dst->ne[3]; i3++) {
-        for (uint32_t i2 = 0; i2 < dst->ne[2]; i2++) {
-            uint8_t *       d  = (uint8_t *) dst->data  + i2 * dst->nb[2]  + i3 * dst->nb[3];
-            const uint8_t * s0 = (uint8_t *) src0->data + i2 * src0->nb[2] + i3 * src0->nb[3];
-            const uint8_t * s1 = (uint8_t *) src1->data + i2 * src1->nb[2] + i3 * src1->nb[3];
+    uint32_t i[4] = { 0, r0 % ne1, (r0 / ne1) % ne2, r0 / (ne1 * ne2) };
 
-            if (start_i < src0_ne1) {
-                const uint32_t e = MIN(end_i, src0_ne1);
-                hvx_copy_uu(d + start_i * dst->nb[1], s0 + start_i * src0->nb[1], (e - start_i) * ne0, type_size);
+    for (uint32_t r = r0; r < r1; r++) {
+        uint8_t * d = (uint8_t *) dst->data + i[1] * dst->nb[1] + i[2] * dst->nb[2] + i[3] * dst->nb[3];
+        if (dim == 0) {
+            concat_copy(d,      (const uint8_t *) src0->data + i[1] * src0->nb[1] + i[2] * src0->nb[2] + i[3] * src0->nb[3], n0);
+            concat_copy(d + n0, (const uint8_t *) src1->data + i[1] * src1->nb[1] + i[2] * src1->nb[2] + i[3] * src1->nb[3], n1);
+        } else {
+            // pick the half by index, not by pointer: src0 and src1 are the same tensor in concat(x, x)
+            uint32_t j[4] = { 0, i[1], i[2], i[3] };
+            const struct htp_tensor * src = src0;
+            if (j[dim] >= src0->ne[dim]) {
+                j[dim] -= src0->ne[dim];
+                src     = src1;
             }
-            if (end_i > src0_ne1) {
-                const uint32_t b = MAX(start_i, src0_ne1);
-                hvx_copy_uu(d + b * dst->nb[1], s1 + (b - src0_ne1) * src1->nb[1], (end_i - b) * ne0, type_size);
+            concat_copy(d, (const uint8_t *) src->data + j[1] * src->nb[1] + j[2] * src->nb[2] + j[3] * src->nb[3], n0);
+        }
+        if (++i[1] == ne1) {
+            i[1] = 0;
+            if (++i[2] == ne2) {
+                i[2] = 0;
+                i[3]++;
             }
         }
     }
@@ -253,6 +318,11 @@ static void concat_generic(unsigned int nth, unsigned int ith, void * data) {
     }
 }
 
+static bool concat_is_contig(const struct htp_tensor * t, uint32_t type_size) {
+    return t->nb[0] == type_size && t->nb[1] == t->ne[0] * t->nb[0] && t->nb[2] == t->ne[1] * t->nb[1] &&
+           t->nb[3] == t->ne[2] * t->nb[2];
+}
+
 int op_concat(struct htp_ops_context * octx) {
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * src1 = octx->src[1];
@@ -265,10 +335,9 @@ int op_concat(struct htp_ops_context * octx) {
     const uint32_t type_size = (dst->type == HTP_TYPE_F32 || dst->type == HTP_TYPE_I32) ? 4 : 2;
     bool is_src1_transposed  = (src1->nb[0] > src1->nb[1]);
     bool is_src0_transposed  = (src0->nb[0] > src0->nb[1]);
-    bool is_dim1_contig      = dim == 1 &&
-                               src0->nb[0] == type_size && src0->nb[1] == src0->ne[0] * type_size &&
-                               src1->nb[0] == type_size && src1->nb[1] == src1->ne[0] * type_size &&
-                               dst->nb[0]  == type_size && dst->nb[1]  == dst->ne[0]  * type_size;
+    bool is_contig           = concat_is_contig(src0, type_size) && concat_is_contig(src1, type_size) &&
+                               concat_is_contig(dst, type_size);
+    bool is_rows             = src0->nb[0] == type_size && src1->nb[0] == type_size && dst->nb[0] == type_size;
 
     uint32_t n_threads = octx->n_threads;
     struct htp_concat_context cctx;
@@ -313,9 +382,22 @@ int op_concat(struct htp_ops_context * octx) {
         } else {
             worker_func = concat_2d_f16_transposed;
         }
-    } else if (is_dim1_contig) {
-        cctx.nrows_per_thread = hmx_ceil_div(dst->ne[1], n_threads);
-        worker_func = concat_dim1_contig;
+    } else if (is_contig) {
+        cctx.outer = 1;
+        cctx.row0  = type_size;
+        cctx.row1  = type_size;
+        for (int i = 0; i < HTP_OP_MAX_DIMS; i++) {
+            if (i <= dim) {
+                cctx.row0 *= src0->ne[i];
+                cctx.row1 *= src1->ne[i];
+            } else {
+                cctx.outer *= dst->ne[i];
+            }
+        }
+        worker_func = concat_contig;
+    } else if (is_rows) {
+        cctx.nrows_per_thread = hmx_ceil_div(dst->ne[1] * dst->ne[2] * dst->ne[3], n_threads);
+        worker_func = concat_rows;
     }
 
     worker_pool_run_func(octx->ctx->worker_pool, worker_func, &cctx, n_threads);
