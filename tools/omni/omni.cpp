@@ -6078,7 +6078,9 @@ static bool generate_audio_tokens_local(
         }
     }
     
-    return !output_audio_tokens.empty();
+    // 到这里 T2WOut（is_end_of_turn 时带 is_final）已经推送；0 个 token 也返回 true，
+    // 否则调用方会给同一轮再补发一个 is_final
+    return true;
 }
 
 // Helper function to play WAV file
@@ -9094,7 +9096,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             continue;
         }
         
-        // Get all available tokens from queue
+        // Get all available tokens from queue (duplex: up to and including the first is_final item)
         std::vector<llama_token> new_tokens;
         bool is_final = false;
         bool is_chunk_end = false;  // 标记 TTS chunk 结束
@@ -9118,6 +9120,12 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                 received_round_idx = t2w_out->round_idx;
             }
             delete t2w_out;
+            
+            // 双工：遇到轮次结束（is_final）立即停止，先把本轮 flush 完，下一轮的 item 留给下次迭代处理
+            // （单工的 TTS 线程会对同一轮连发两个 is_final，仍需在一次 drain 里合并）
+            if (ctx_omni->duplex_mode && is_final) {
+                break;
+            }
         }
         
         lock.unlock();
