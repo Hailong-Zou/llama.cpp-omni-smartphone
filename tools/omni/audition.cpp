@@ -243,7 +243,7 @@ struct audition_ctx {
             throw std::runtime_error("failed to initialize CPU backend");
         }
         if (audition_params.use_gpu) {
-            auto backend_name = std::getenv("MTMD_BACKEND_DEVICE");
+            auto backend_name = std::getenv("OMNI_APM_DEVICE");
             if (backend_name != nullptr) {
                 backend = ggml_backend_init_by_name(backend_name, nullptr);
                 if (!backend) {

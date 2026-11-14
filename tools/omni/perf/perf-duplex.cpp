@@ -404,6 +404,42 @@ int main(int argc, char ** argv) {
     if (const char * v = std::getenv("OMNI_T2W_DEVICE")) {
         if (*v) token2wav_device = v;
     }
+    // 环境变量里的设备名是用户输入：名字不存在就停
+    auto env_device = [](const char * var, const std::string & name) {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
+        if (dev == nullptr) {
+            fprintf(stderr, "Error: %s: no device named \"%s\"\n", var, name.c_str());
+            std::exit(1);
+        }
+        return dev;
+    };
+    // 编码器设备：vision.cpp / audition.cpp 读这两个变量；没设且默认设备存在时在这里填默认值
+    auto encoder_device = [&](const char * var, const char * def) {
+        if (const char * v = std::getenv(var)) {
+            env_device(var, v);
+        } else if (ggml_backend_dev_by_name(def)) {
+            setenv(var, def, 1);
+        }
+    };
+    encoder_device("OMNI_VPM_DEVICE", "HTP2");  // VPM 独占 HTP2
+    encoder_device("OMNI_APM_DEVICE", "HTP1");  // APM 与 LLM 第 20-35 层共用 HTP1
+    // LLM 层的设备与切分比例（同 llama --device / --tensor-split）。有 4 个 HTP 会话时默认 HTP0,HTP1 + 19.5,17.5：
+    // -ngl 99 时 llama 把 36 层加输出层按 37 份切，第 il 层放在累计比例首个大于 il/37 的设备上。分界 19.5/37
+    // 落在第 19 层（19/37）和第 20 层（20/37）之间 → HTP0 第 0-19 层，HTP1 第 20-35 层和输出层。
+    // 20,16 的分界 20/36 > 20/37，会得到 21 + 15 层。
+    std::vector<ggml_backend_dev_t> llm_devices;
+    std::vector<float>              llm_split;
+    if (const char * v = std::getenv("OMNI_LLM_DEVICES")) {
+        for (const auto & name : string_split<std::string>(v, ',')) {
+            llm_devices.push_back(env_device("OMNI_LLM_DEVICES", name));
+        }
+    } else if (ggml_backend_dev_by_name("HTP3")) {
+        llm_devices = { ggml_backend_dev_by_name("HTP0"), ggml_backend_dev_by_name("HTP1") };
+        llm_split   = { 19.5f, 17.5f };
+    }
+    if (const char * v = std::getenv("OMNI_LLM_TENSOR_SPLIT")) {
+        llm_split = string_split<float>(v, ',');
+    }
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -493,6 +529,11 @@ int main(int argc, char ** argv) {
     params.tts_model    = paths.tts;
     params.n_ctx        = n_ctx;
     params.n_gpu_layers = n_gpu_layers;
+    if (!llm_devices.empty()) {
+        params.devices = llm_devices;
+        params.devices.push_back(nullptr);
+    }
+    std::copy(llm_split.begin(), llm_split.end(), params.tensor_split);
     if (vision_backend == "coreml") {
         params.vision_coreml_model_path = paths.vision_coreml;
     }
