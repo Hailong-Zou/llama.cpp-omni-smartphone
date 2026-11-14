@@ -160,9 +160,9 @@ class flowExtraModelLoaderGGUF {
 namespace omni {
 namespace flow_matching {
 // Attention cache of one DiT block at one ODE step, written in place (llama.cpp KV-cache style).
-// k [head_dim, T_buf, num_heads * B] and v [T_buf, head_dim, num_heads * B] (V transposed) are the layouts that
-// the two attention mul_mats read, so the attention reads views of them. Frames [T_buf - t_cache, T_buf) hold the
-// cache. The dt frames of a chunk are written right before them, so the keys stay in the order [new | cache].
+// k and v are F16 [head_dim, T_buf, num_heads * B], the layout that flash attention reads, so the attention reads
+// views of them. Frames [T_buf - t_cache, T_buf) hold the cache. The dt frames of a chunk are written right before
+// them, so the keys stay in the order [new | cache].
 struct fmAttnKV {
     ggml_tensor * k       = nullptr;
     ggml_tensor * v       = nullptr;
@@ -245,7 +245,7 @@ struct fmCFMCache {
     ggml_tensor * cnn_cache = nullptr;
     ggml_tensor * att_cache = nullptr;
     // input only, instead of att_cache: in-place attention cache (fmAttnKV) of all slots (step * depth + block),
-    // k [head_dim, T_buf, num_heads * B, slots], v [T_buf, head_dim, num_heads * B, slots]
+    // k and v F16 [head_dim, T_buf, num_heads * B, slots]
     ggml_tensor * k_cache    = nullptr;
     ggml_tensor * v_cache    = nullptr;
     int64_t       kv_t_cache = 0;
