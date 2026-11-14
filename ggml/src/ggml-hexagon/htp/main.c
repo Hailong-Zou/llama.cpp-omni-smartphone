@@ -780,7 +780,7 @@ static void proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, 
 }
 
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
-#define DSPQUEUE_POLL_COUNT        100
+#define DSPQUEUE_POLL_COUNT        3
 
 static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
     struct htp_context * ctx = (struct htp_context *) context;
