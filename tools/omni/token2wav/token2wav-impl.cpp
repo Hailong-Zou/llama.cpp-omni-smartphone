@@ -1302,13 +1302,10 @@ ggml_tensor * build_mish(ggml_context * ctx, ggml_tensor * x) {
     if (ctx == nullptr || x == nullptr) {
         return nullptr;
     }
-    ggml_tensor * zeros          = ggml_sub(ctx, x, x);
-    ggml_tensor * ones           = ggml_exp(ctx, zeros);
-    ggml_tensor * exp_x          = ggml_exp(ctx, x);
-    ggml_tensor * exp_x_plus_one = ggml_add(ctx, exp_x, ones);
-    ggml_tensor * softplus_x     = ggml_log(ctx, exp_x_plus_one);
-    ggml_tensor * tanh_softplus  = ggml_tanh(ctx, softplus_x);
-    ggml_tensor * y              = ggml_mul(ctx, x, tanh_softplus);
+    // mish(x) = x * tanh(softplus(x)); softplus and tanh run on the HTP, a LOG op would not
+    ggml_tensor * softplus_x    = ggml_softplus(ctx, x);
+    ggml_tensor * tanh_softplus = ggml_tanh(ctx, softplus_x);
+    ggml_tensor * y             = ggml_mul(ctx, x, tanh_softplus);
     return y;
 }
 ggml_tensor * build_modulate(ggml_context * ctx, ggml_tensor * x, ggml_tensor * shift, ggml_tensor * scale) {
