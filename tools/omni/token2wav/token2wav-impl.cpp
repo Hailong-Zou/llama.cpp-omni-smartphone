@@ -1091,30 +1091,37 @@ void fmCausalConv1d::set_parameters(ggml_tensor * weight, ggml_tensor * bias) {
     weight_ = weight;
     bias_   = bias;
 }
-// 构建整段卷积计算图
-ggml_tensor * fmCausalConv1d::build_forward_graph(ggml_context * ctx, ggml_tensor * x) const {
-    if (ctx == nullptr || x == nullptr) {
-        return nullptr;
+// 卷积主体：x_cat [Cin, K-1+T, B] -> y [Cout, T, B]，y[:, t] = sum_k W_k x_cat[:, t+k]
+// weight_ 由 loader 存成 [Cin, Cout, K]：一个 MUL_MAT 算出全部 K 个 tap，再在错开 k 帧的 view 上相加（不用 IM2COL）
+ggml_tensor * fmCausalConv1d::build_taps_graph(ggml_context * ctx, ggml_tensor * x_cat, int64_t T) const {
+    const int64_t Cin   = weight_->ne[0];
+    const int64_t Cout  = weight_->ne[1];
+    const int64_t K     = weight_->ne[2];
+    const int64_t T_cat = x_cat->ne[1];
+    const int64_t B     = x_cat->ne[2];
+    ggml_tensor * w_2d = ggml_reshape_2d(ctx, weight_, Cin, Cout * K);
+    ggml_tensor * x_2d = ggml_reshape_2d(ctx, x_cat, Cin, T_cat * B);
+    ggml_tensor * z    = ggml_mul_mat(ctx, w_2d, x_2d);  // [Cout * K, T_cat * B]
+    ggml_tensor * y    = nullptr;
+    for (int64_t k = 0; k < K; ++k) {
+        ggml_tensor * tap = ggml_view_3d(ctx, z, Cout, T, B, z->nb[1], z->nb[1] * T_cat,
+                                         static_cast<size_t>(k) * (Cout * z->nb[0] + z->nb[1]));
+        y = y == nullptr ? tap : ggml_add(ctx, y, tap);
     }
-    const int64_t T     = x->ne[1];
-    const int64_t B     = x->ne[2];
-    const int64_t K     = weight_->ne[0];
-    const int64_t Cin_w = weight_->ne[1];
-    const int64_t Cout  = weight_->ne[2];
-    ggml_tensor * x_tcb = ggml_permute(ctx, x, 1, 0, 2, 3);
-    x_tcb               = ggml_cont(ctx, x_tcb);
-    const int     pad_left = static_cast<int>(K - 1);
-    ggml_tensor * x_pad    = ggml_pad_ext(ctx, x_tcb, pad_left, 0, 0, 0, 0, 0, 0, 0);
-    ggml_tensor * col = ggml_im2col(ctx, weight_, x_pad, 1, 0, 0, 0, 1, 0, false, GGML_TYPE_F32);
-    ggml_tensor * col_2d = ggml_reshape_2d(ctx, col, K * Cin_w, T * B);
-    ggml_tensor * w_2d = ggml_reshape_2d(ctx, weight_, K * Cin_w, Cout);
-    ggml_tensor * mm = ggml_mul_mat(ctx, w_2d, col_2d);
-    ggml_tensor * y = ggml_reshape_3d(ctx, mm, Cout, T, B);
     if (bias_ != nullptr) {
         ggml_tensor * bias_broadcast = ggml_reshape_3d(ctx, bias_, Cout, 1, 1);
         y                            = ggml_add(ctx, y, bias_broadcast);
     }
     return y;
+}
+// 构建整段卷积计算图
+ggml_tensor * fmCausalConv1d::build_forward_graph(ggml_context * ctx, ggml_tensor * x) const {
+    if (ctx == nullptr || x == nullptr) {
+        return nullptr;
+    }
+    const int     pad_left = kernel_size_ - 1;
+    ggml_tensor * x_pad    = ggml_pad_ext(ctx, ggml_cont(ctx, x), 0, 0, pad_left, 0, 0, 0, 0, 0);
+    return build_taps_graph(ctx, x_pad, x->ne[1]);
 }
 // 构建分块卷积并更新缓存
 ggml_tensor * fmCausalConv1d::build_forward_chunk_graph(ggml_context * ctx,
@@ -1127,9 +1134,6 @@ ggml_tensor * fmCausalConv1d::build_forward_chunk_graph(ggml_context * ctx,
     const int64_t Cin   = x->ne[0];
     const int64_t dt    = x->ne[1];
     const int64_t B     = x->ne[2];
-    const int64_t K     = weight_->ne[0];
-    const int64_t Cin_w = weight_->ne[1];
-    const int64_t Cout  = weight_->ne[2];
     const int64_t pad   = kernel_size_ - 1;
     ggml_tensor * cache_in = cnn_cache;
     if (cache_in == nullptr) {
@@ -1143,27 +1147,14 @@ ggml_tensor * fmCausalConv1d::build_forward_chunk_graph(ggml_context * ctx,
     } else {
     }
     cache_in = ggml_cont(ctx, cache_in);
-    ggml_tensor * cache_tcb = ggml_permute(ctx, cache_in, 1, 0, 2, 3);
-    cache_tcb               = ggml_cont(ctx, cache_tcb);
-    ggml_tensor * x_tcb = ggml_permute(ctx, x, 1, 0, 2, 3);
-    x_tcb               = ggml_cont(ctx, x_tcb);
-    ggml_tensor * x_cat_tcb = ggml_concat(ctx, cache_tcb, x_tcb, 0);
-    ggml_tensor * col = ggml_im2col(ctx, weight_, x_cat_tcb, 1, 0, 0, 0, 1, 0, false, GGML_TYPE_F32);
-    ggml_tensor * col_2d = ggml_reshape_2d(ctx, col, K * Cin_w, dt * B);
-    ggml_tensor * w_2d = ggml_reshape_2d(ctx, weight_, K * Cin_w, Cout);
-    ggml_tensor * mm = ggml_mul_mat(ctx, w_2d, col_2d);
-    ggml_tensor * y = ggml_reshape_3d(ctx, mm, Cout, dt, B);
-    if (bias_ != nullptr) {
-        ggml_tensor * bias_broadcast = ggml_reshape_3d(ctx, bias_, Cout, 1, 1);
-        y                            = ggml_add(ctx, y, bias_broadcast);
+    ggml_tensor * x_cont = x;
+    if (x_cont->op != GGML_OP_RESHAPE && x_cont->op != GGML_OP_NONE) {
+        x_cont = ggml_cont(ctx, x_cont);
     }
+    // [cache | x] along time (dim 1): the conv input, and its last pad frames are the new cache
+    ggml_tensor * x_cat_ctb = ggml_concat(ctx, cache_in, x_cont, 1);
+    ggml_tensor * y         = build_taps_graph(ctx, x_cat_ctb, dt);
     if (new_cache != nullptr) {
-        ggml_tensor * x_cont = x;
-        if (x_cont->op != GGML_OP_RESHAPE && x_cont->op != GGML_OP_NONE) {
-            x_cont = ggml_cont(ctx, x_cont);
-        }
-        ggml_tensor * x_cat_ctb = ggml_concat(ctx, cache_in, x_cont, 1);
-        x_cat_ctb               = ggml_cont(ctx, x_cat_ctb);
         const size_t nb1    = x_cat_ctb->nb[1];
         const size_t nb2    = x_cat_ctb->nb[2];
         const size_t offset = nb1 * static_cast<size_t>(dt);
@@ -1910,9 +1901,12 @@ bool fmFlowMatchingModelLoaderGGUF::load_from_file(const std::string & gguf_path
             LOG_ERROR( "fmFlowMatchingModelLoaderGGUF: missing meta tensor: %s\n", name);
             return false;
         }
-        ggml_tensor * data_tensor = f16_matrix_weights && ggml_n_dims(meta_tensor) >= 2
-                                        ? ggml_new_tensor(ctx_data_, GGML_TYPE_F16, GGML_MAX_DIMS, meta_tensor->ne)
-                                        : ggml_dup_tensor(ctx_data_, meta_tensor);
+        // the only 3D tensors are the DiT conv weights [K, Cin, Cout]; they are stored as [Cin, Cout, K] (fmCausalConv1d)
+        const int64_t * ne = meta_tensor->ne;
+        const int64_t   ne_conv[GGML_MAX_DIMS] = { ne[1], ne[2], ne[0], ne[3] };
+        ggml_tensor * data_tensor = ggml_new_tensor(ctx_data_,
+                                                    f16_matrix_weights && ggml_n_dims(meta_tensor) >= 2 ? GGML_TYPE_F16 : meta_tensor->type,
+                                                    GGML_MAX_DIMS, ggml_n_dims(meta_tensor) == 3 ? ne_conv : ne);
         ggml_set_name(data_tensor, name);
         tensors_.emplace(std::string(name), data_tensor);
         to_load.push_back(data_tensor);
@@ -1971,6 +1965,25 @@ bool fmFlowMatchingModelLoaderGGUF::load_from_file(const std::string & gguf_path
         if (!fin) {
             LOG_ERROR( "fmFlowMatchingModelLoaderGGUF: read failed for tensor: %s\n", t->name);
             return false;
+        }
+        if (ggml_n_dims(t) == 3) {
+            // conv weight: file order [K, Cin, Cout] -> [Cin, Cout, K]
+            const int64_t Cin  = t->ne[0];
+            const int64_t Cout = t->ne[1];
+            const int64_t K    = t->ne[2];
+            const size_t  es   = ggml_type_size(t->type);
+            std::vector<uint8_t> src(nbytes);
+            std::vector<uint8_t> dst(nbytes);
+            ggml_backend_tensor_get(t, src.data(), 0, nbytes);
+            for (int64_t oc = 0; oc < Cout; ++oc) {
+                for (int64_t ic = 0; ic < Cin; ++ic) {
+                    for (int64_t k = 0; k < K; ++k) {
+                        std::memcpy(dst.data() + ((k * Cout + oc) * Cin + ic) * es,
+                                    src.data() + ((oc * Cin + ic) * K + k) * es, es);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, dst.data(), 0, nbytes);
         }
     }
     return true;

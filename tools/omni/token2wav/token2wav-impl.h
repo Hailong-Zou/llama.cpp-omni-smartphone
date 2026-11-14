@@ -319,6 +319,7 @@ class fmCausalConv1d {
     int out_channels() const { return out_channels_; }
     int kernel_size() const { return kernel_size_; }
   private:
+    ggml_tensor * build_taps_graph(ggml_context * ctx, ggml_tensor * x_cat, int64_t T) const;
     int in_channels_;
     int out_channels_;
     int kernel_size_;
