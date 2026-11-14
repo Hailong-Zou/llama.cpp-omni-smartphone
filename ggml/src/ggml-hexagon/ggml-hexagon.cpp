@@ -59,6 +59,10 @@ static int    opt_verbose = 0;
 static int    opt_profile = 0; // profiling mode (0-disabled, 1-basic, 2-pmu)
 static int    opt_hostbuf = 1; // hostbuf ON by default
 
+// DSP priority of each session (QuRT thread priority, lower value = higher priority), in device order;
+// one value applies to all sessions, 0 or empty keeps the FastRPC default
+static u32vec opt_prio;
+
 // Default PMU events, if profiling with PMU (mode=2) is enabled
 // See https://docs.qualcomm.com/doc/80-N2040-60/topic/pmu-events.html
 //     https://docs.qualcomm.com/doc/80-N2040-61/topic/hvx-pmu-events.html
@@ -2429,12 +2433,16 @@ void ggml_hexagon_session::allocate(int dev_id) noexcept(false) {
     this->op_batch = new ggml_hexagon_opbatch(this, opt_opbatch, opt_vmem);
 
     // Start dspqueue/opbatch processing
-    err = htp_iface_start(this->handle, dev_id, this->queue_id, opt_nhvx, opt_use_hmx, opt_vmem);
+    const uint32_t prio     = opt_prio.empty() ? 0 : opt_prio[std::min<size_t>(dev_id, opt_prio.size() - 1)];
+    int32_t        prio_err = 0;
+    uint32_t       prio_now = 0;
+    err = htp_iface_start(this->handle, dev_id, this->queue_id, opt_nhvx, opt_use_hmx, opt_vmem, prio, &prio_err, &prio_now);
     if (err != 0) {
         GGML_LOG_ERROR("ggml-hex: %s failed to start session: 0x%08x\n", this->c_name(), (unsigned) err);
         throw std::runtime_error("ggml-hex: iface start failed (see log for details)");
     }
     this->valid_iface = true;
+    GGML_LOG_INFO("ggml-hex: %s dsp priority : asked %u got %u (set err %d)\n", this->c_name(), prio, prio_now, prio_err);
 }
 
 void ggml_hexagon_session::release() noexcept(true) {
@@ -3957,6 +3965,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_arch     = getenv("GGML_HEXAGON_ARCH");
     const char * str_vmem     = getenv("GGML_HEXAGON_VMEM");
     const char * str_mbuf     = getenv("GGML_HEXAGON_MBUF");
+    const char * str_prio     = getenv("GGML_HEXAGON_PRIO");
 
     // Init Arch first since it affects other defaults
     if (!str_arch) {
@@ -3994,6 +4003,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_hostbuf   = str_hostbuf  ? atoi(str_hostbuf)                      : opt_hostbuf;
     opt_mbuf      = str_mbuf     ? strtoul(str_mbuf, NULL, 0) * MiB       : opt_mbuf;
     opt_vmem      = str_vmem     ? strtoul(str_vmem, NULL, 0) * MiB       : opt_vmem;
+    opt_prio      = str_prio     ? str_to_vec<uint32_t>(str_prio)         : opt_prio;
 
     if (opt_ndev > GGML_HEXAGON_MAX_SESSIONS) {
         opt_ndev = GGML_HEXAGON_MAX_SESSIONS;

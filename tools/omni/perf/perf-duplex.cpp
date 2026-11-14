@@ -399,6 +399,11 @@ int main(int argc, char ** argv) {
     int  wait_frame_ms = 60000;  // 等单帧判定结果的超时(积压时帧间隔可近 30s,30s 易提前断)
     std::string test_prefix;
     int test_count = 0;
+    // HTP 会话的 DSP 优先级（QuRT 线程优先级，数值小 = 优先级高），按 HTP0-3 顺序；环境变量优先。
+    // 必须在第一个 ggml_backend 调用（它打开会话）之前设好。默认 LLM（HTP0、HTP1 含 APM）最高，DiT（HTP3）次之，
+    // VPM（HTP2）最低。相隔 10：持有 VTCM 的会话把自己的优先级降 10（htp/main.c vtcm_acquire），请求方数值小于
+    // 持有方 + 10 才抢得到，所以低一级的会话抢不到高一级的，同级的仍互相让出。
+    setenv("GGML_HEXAGON_PRIO", "182,182,202,192", 0);
     // Hexagon 构建默认 token2mel 走 HTP3（sched）；其他构建保持 "gpu"（先 GPU，没有则 CPU）
     std::string token2wav_device = ggml_backend_dev_by_name("HTP3") ? "HTP3" : "gpu";
     if (const char * v = std::getenv("OMNI_T2W_DEVICE")) {

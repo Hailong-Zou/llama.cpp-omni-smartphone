@@ -359,7 +359,8 @@ static void vtcm_free(struct htp_context * ctx) {
 static void htp_packet_callback(dspqueue_t queue, int error, void * context);
 static void htp_error_callback(dspqueue_t queue, int error, void * context);
 
-AEEResult htp_iface_start(remote_handle64 handle, uint32 sess_id, uint64 dsp_queue_id, uint32 n_hvx, uint32 use_hmx, uint64_t max_vmem) {
+AEEResult htp_iface_start(remote_handle64 handle, uint32 sess_id, uint64 dsp_queue_id, uint32 n_hvx, uint32 use_hmx, uint64_t max_vmem,
+                          uint32 prio, int32 * prio_err, uint32 * prio_now) {
     struct htp_context * ctx = (struct htp_context *) handle;
 
     if (!ctx) {
@@ -370,6 +371,10 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32 sess_id, uint64 dsp_que
         FARF(ERROR, "Queue already open");
         return AEE_EITEMBUSY;
     }
+
+    // Session priority (QuRT thread priority, lower value = higher priority; 0 = keep). VTCM requests carry the
+    // priority of the calling thread (HAP_compute_res.h), and the threads created below copy it from this thread.
+    *prio_err = prio ? qurt_thread_set_priority(qurt_thread_get_id(), prio) : 0;
 
     // Import queue created on the CPU
     int err = dspqueue_import(dsp_queue_id,         // Queue ID from dspqueue_export
@@ -385,6 +390,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32 sess_id, uint64 dsp_que
     ctx->max_vmem    = max_vmem;
     ctx->thread_id   = qurt_thread_get_id();
     ctx->thread_prio = qurt_thread_get_priority(ctx->thread_id);
+    *prio_now        = ctx->thread_prio;
 
     // allocate VTCM
     err = vtcm_alloc(ctx);
@@ -788,6 +794,13 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
     int err;
 
     uint32_t poll_count;
+
+    // dspqueue runs this callback on its own thread, and vtcm_acquire() below uses this thread's priority:
+    // keep it at the session priority (htp_iface_start)
+    const qurt_thread_t tid = qurt_thread_get_id();
+    if (qurt_thread_get_priority(tid) != ctx->thread_prio) {
+        qurt_thread_set_priority(tid, ctx->thread_prio);
+    }
 
 process:
     poll_count = DSPQUEUE_POLL_COUNT;
