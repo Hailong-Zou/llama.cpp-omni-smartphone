@@ -399,7 +399,8 @@ int main(int argc, char ** argv) {
     int  wait_frame_ms = 60000;  // 等单帧判定结果的超时(积压时帧间隔可近 30s,30s 易提前断)
     std::string test_prefix;
     int test_count = 0;
-    std::string token2wav_device = "gpu";
+    // Hexagon 构建默认 token2mel 走 HTP3（sched）；其他构建保持 "gpu"（先 GPU，没有则 CPU）
+    std::string token2wav_device = ggml_backend_dev_by_name("HTP3") ? "HTP3" : "gpu";
     if (const char * v = std::getenv("OMNI_T2W_DEVICE")) {
         if (*v) token2wav_device = v;
     }
