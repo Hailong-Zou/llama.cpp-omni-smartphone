@@ -249,6 +249,9 @@ struct fmCFMCache {
     ggml_tensor * k_cache    = nullptr;
     ggml_tensor * v_cache    = nullptr;
     int64_t       kv_t_cache = 0;
+    // input only: timestep frequency embedding of each ODE step, computed once on the host
+    // [frequency_embedding_size, B_total, steps]; null = the graph embeds the timesteps itself
+    ggml_tensor * t_freq     = nullptr;
     void clear() {
         n_time = depth = num_heads = head_dim = 0;
         cnn_cache                             = nullptr;
@@ -256,6 +259,7 @@ struct fmCFMCache {
         k_cache                               = nullptr;
         v_cache                               = nullptr;
         kv_t_cache                            = 0;
+        t_freq                                = nullptr;
     }
 };
 class fmCausalConditionalCFM {
@@ -401,11 +405,12 @@ class fmDiT {
                                  ggml_tensor *  cond,
                                  int64_t        T,
                                  int64_t        B_total) const;
+    // t_embed: output of timestep_embedder()
     // kv: nullptr, or one in-place attention cache per block (then prev_att_cache is empty or all nullptr)
     ggml_tensor * build_forward_chunk_graph_pre(ggml_context *                     ctx,
                                                 ggml_tensor *                      x,
                                                 ggml_tensor *                      cond_cat,
-                                                ggml_tensor *                      t,
+                                                ggml_tensor *                      t_embed,
                                                 const std::vector<ggml_tensor *> & prev_cnn_cache,
                                                 const std::vector<ggml_tensor *> & prev_att_cache,
                                                 std::vector<ggml_tensor *> &       new_cnn_cache,
@@ -818,10 +823,16 @@ class fmTimestepEmbedder {
                         ggml_tensor * mlp2_weight,
                         ggml_tensor * mlp2_bias);
     ggml_tensor * build_forward_graph(ggml_context * ctx, ggml_tensor * t) const;
+    // the MLP part only, on a frequency embedding [frequency_embedding_size, n] (see frequency_embedding)
+    ggml_tensor * build_mlp_graph(ggml_context * ctx, ggml_tensor * emb) const;
+    // writes the frequency embedding of one timestep t, frequency_embedding_size floats
+    void frequency_embedding(float t, float * out) const;
+    int  frequency_embedding_size() const { return frequency_embedding_size_; }
   private:
     int hidden_size_;
     int frequency_embedding_size_;
     float scale_ = 1000.0f;
+    int   max_period_ = 10000;
     ggml_tensor * mlp1_weight_ = nullptr;
     ggml_tensor * mlp1_bias_   = nullptr;
     ggml_tensor * mlp2_weight_ = nullptr;

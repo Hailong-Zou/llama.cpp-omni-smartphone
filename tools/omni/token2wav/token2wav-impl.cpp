@@ -948,11 +948,17 @@ ggml_tensor * fmCausalConditionalCFM::build_forward_chunk_graph(ggml_context *  
     for (int step_idx = 1; step_idx <= steps; ++step_idx) {
         const int     step = step_idx - 1;
         ggml_tensor * x_in = ggml_concat(ctx, x, x, 2);
-        ggml_tensor * t_in = build_timestep_tensor(ctx, B_total, t_scalar);
-        {
-            char name_buf[80];
+        ggml_tensor * t_embed = nullptr;
+        if (cache_in != nullptr && cache_in->t_freq != nullptr) {
+            ggml_tensor * t_freq = cache_in->t_freq;
+            t_embed              = estimator_->timestep_embedder()->build_mlp_graph(
+                ctx, ggml_view_2d(ctx, t_freq, t_freq->ne[0], t_freq->ne[1], t_freq->nb[1], step * t_freq->nb[2]));
+        } else {
+            ggml_tensor * t_in = build_timestep_tensor(ctx, B_total, t_scalar);
+            char          name_buf[80];
             std::snprintf(name_buf, sizeof(name_buf), "fm_cfm_t_in_chunk%d_step%d", call_id, step);
             ggml_set_name(t_in, name_buf);
+            t_embed = estimator_->timestep_embedder()->build_forward_graph(ctx, t_in);
         }
         std::vector<ggml_tensor *> prev_cnn_cache;
         std::vector<ggml_tensor *> prev_att_cache;
@@ -987,7 +993,7 @@ ggml_tensor * fmCausalConditionalCFM::build_forward_chunk_graph(ggml_context *  
         std::vector<ggml_tensor *> new_cnn_vec;
         std::vector<ggml_tensor *> new_att_vec;
         ggml_tensor * dphi_all = estimator_->build_forward_chunk_graph_pre(
-            ctx, x_in, cond_cat, t_in, prev_cnn_cache, prev_att_cache, new_cnn_vec, new_att_vec,
+            ctx, x_in, cond_cat, t_embed, prev_cnn_cache, prev_att_cache, new_cnn_vec, new_att_vec,
             k_cache != nullptr ? step_kv.data() : nullptr);
         ggml_tensor * dphi_main = ggml_view_3d(ctx, dphi_all, C, T, B, dphi_all->nb[1], dphi_all->nb[2], 0);
         const size_t  offset_cfg = static_cast<size_t>(B) * dphi_all->nb[2];
@@ -1545,18 +1551,17 @@ ggml_tensor * fmDiT::build_cond_cat(ggml_context * ctx,
 ggml_tensor * fmDiT::build_forward_chunk_graph_pre(ggml_context *                     ctx,
                                                    ggml_tensor *                      x,
                                                    ggml_tensor *                      cond_cat,
-                                                   ggml_tensor *                      t,
+                                                   ggml_tensor *                      t_embed,
                                                    const std::vector<ggml_tensor *> & prev_cnn_cache,
                                                    const std::vector<ggml_tensor *> & prev_att_cache,
                                                    std::vector<ggml_tensor *> &       new_cnn_cache,
                                                    std::vector<ggml_tensor *> &       new_att_cache,
                                                    const fmAttnKV *                   kv) const {
-    if (ctx == nullptr || x == nullptr || cond_cat == nullptr || t == nullptr) {
+    if (ctx == nullptr || x == nullptr || cond_cat == nullptr || t_embed == nullptr) {
         new_cnn_cache.clear();
         new_att_cache.clear();
         return nullptr;
     }
-    ggml_tensor * t_embed    = t_embedder_->build_forward_graph(ctx, t);
     ggml_tensor * t_embed_3d = ggml_reshape_3d(ctx, t_embed, hidden_size_, 1, t_embed->ne[1]);
     ggml_tensor * x_cat      = ggml_concat(ctx, x, cond_cat, 0);
     ggml_tensor * mask       = nullptr;
@@ -2800,13 +2805,26 @@ ggml_tensor * fmTimestepEmbedder::build_forward_graph(ggml_context * ctx, ggml_t
     if (ctx == nullptr || t == nullptr) {
         return nullptr;
     }
-    const int     max_period = 10000;
-    ggml_tensor * t_scaled   = ggml_scale(ctx, t, scale_);
-    ggml_tensor * emb        = ggml_timestep_embedding(ctx, t_scaled, frequency_embedding_size_, max_period);
+    ggml_tensor * t_scaled = ggml_scale(ctx, t, scale_);
+    ggml_tensor * emb      = ggml_timestep_embedding(ctx, t_scaled, frequency_embedding_size_, max_period_);
+    return build_mlp_graph(ctx, emb);
+}
+ggml_tensor * fmTimestepEmbedder::build_mlp_graph(ggml_context * ctx, ggml_tensor * emb) const {
     ggml_tensor * h = build_linear(ctx, emb, mlp1_weight_, mlp1_bias_);
     h               = ggml_silu(ctx, h);
     ggml_tensor * out = build_linear(ctx, h, mlp2_weight_, mlp2_bias_);
     return out;
+}
+// host side of ggml_timestep_embedding(t * scale_), the same float math as the CPU op: [cos | sin]
+void fmTimestepEmbedder::frequency_embedding(float t, float * out) const {
+    const float timestep = t * scale_;
+    const int   half     = frequency_embedding_size_ / 2;
+    for (int j = 0; j < half; ++j) {
+        const float freq = (float) expf(-logf(max_period_) * j / half);
+        const float arg  = timestep * freq;
+        out[j]           = cosf(arg);
+        out[j + half]    = sinf(arg);
+    }
 }
 }  // namespace flow_matching
 }  // namespace omni
@@ -7748,6 +7766,7 @@ struct flowGGUFModelRunner::streamSession {
     ggml_tensor * est_att_cache  = nullptr;  // setup_cache only; init_from_host_caches uses est_k_cache / est_v_cache
     ggml_tensor * est_k_cache    = nullptr;
     ggml_tensor * est_v_cache    = nullptr;
+    ggml_tensor * est_t_freq     = nullptr;  // init_from_host_caches: timestep frequency embedding (fmCFMCache::t_freq)
     ggml_tensor * out_feat_nonlast_ctb = nullptr;
     ggml_tensor * out_feat_last_ctb    = nullptr;
     ggml_cgraph * gf_setup   = nullptr;
@@ -8599,8 +8618,11 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         const int64_t n_slots = cache_host.estimator_att_ne[2] / H;
         sess_->est_k_cache = ggml_new_tensor_4d(sess_->ctx, GGML_TYPE_F32, D, T_buf, HB, n_slots);
         sess_->est_v_cache = ggml_new_tensor_4d(sess_->ctx, GGML_TYPE_F32, T_buf, D, HB, n_slots);
+        sess_->est_t_freq  = ggml_new_tensor_3d(
+            sess_->ctx, GGML_TYPE_F32, loader_.decoder()->estimator()->timestep_embedder()->frequency_embedding_size(),
+            2 * B, n_timesteps);
         if (!sess_->conf_cnn_cache || !sess_->conf_att_cache || !sess_->est_cnn_cache || !sess_->est_k_cache ||
-            !sess_->est_v_cache) {
+            !sess_->est_v_cache || !sess_->est_t_freq) {
             sess_->clear();
             return false;
         }
@@ -8610,12 +8632,14 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         ggml_set_output(sess_->est_cnn_cache);
         ggml_set_output(sess_->est_k_cache);
         ggml_set_output(sess_->est_v_cache);
+        ggml_set_output(sess_->est_t_freq);
         flow_matching::fmCFMCache est_in;
         est_in.clear();
         est_in.cnn_cache  = sess_->est_cnn_cache;
         est_in.k_cache    = sess_->est_k_cache;
         est_in.v_cache    = sess_->est_v_cache;
         est_in.kv_t_cache = L;
+        est_in.t_freq     = sess_->est_t_freq;
         flow_matching::fmCFMCache est_out_nonlast;
         est_out_nonlast.clear();
         auto out1 = loader_.model()->build_inference_chunk_graph(sess_->ctx, sess_->chunk_token_ids_tb, sess_->spk_cb,
@@ -8668,7 +8692,8 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
 
         if (loader_.backend_cpu()) {
             sess_->buf_state_dev = runner_alloc_tensors(ggml_backend_get_default_buffer_type(loader_.backend()),
-                                                        { sess_->est_cnn_cache, sess_->est_k_cache, sess_->est_v_cache });
+                                                        { sess_->est_cnn_cache, sess_->est_k_cache, sess_->est_v_cache,
+                                                          sess_->est_t_freq });
             sess_->buf_state_cpu = runner_alloc_tensors(ggml_backend_get_default_buffer_type(loader_.backend_cpu()),
                                                         { sess_->conf_cnn_cache, sess_->conf_att_cache,
                                                           sess_->chunk_token_ids_tb, sess_->spk_cb });
@@ -8728,6 +8753,21 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
                                      cache_host.estimator_cnn_cache.size());
     runner_set_est_kv_cache(sess_->est_k_cache, sess_->est_v_cache, cache_host.estimator_att_cache,
                             cache_host.estimator_att_ne[1], loader_.decoder()->estimator()->num_heads());
+    {
+        // the ODE timesteps are the same in every window: embed them once
+        const auto *       te     = loader_.decoder()->estimator()->timestep_embedder();
+        const int64_t      n_freq = sess_->est_t_freq->ne[0];
+        const int64_t      n_b    = sess_->est_t_freq->ne[1];
+        std::vector<float> t_span;
+        runner_build_cosine_t_span(n_timesteps, t_span);
+        std::vector<float> t_freq((size_t) (n_freq * n_b * n_timesteps));
+        for (int step = 0; step < n_timesteps; ++step) {
+            for (int64_t b = 0; b < n_b; ++b) {
+                te->frequency_embedding(t_span[(size_t) step], &t_freq[(size_t) ((step * n_b + b) * n_freq)]);
+            }
+        }
+        backend_tensor_set(loader_.backend(), sess_->est_t_freq, t_freq.data(), t_freq.size() * sizeof(float));
+    }
     if (runner_backend_is_device(loader_.backend())) {
         ggml_backend_synchronize(loader_.backend());
     }
