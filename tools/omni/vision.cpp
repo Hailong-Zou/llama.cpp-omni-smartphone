@@ -2756,6 +2756,10 @@ void vision_set_batch_encode(struct vision_ctx * ctx, bool enable) {
     }
 }
 
+void vision_set_cpu_threadpool(struct vision_ctx * ctx, struct ggml_threadpool * threadpool) {
+    ggml_backend_cpu_set_threadpool(ctx->backend_cpu, threadpool);
+}
+
 bool vision_get_batch_encode(const struct vision_ctx * ctx) {
     return ctx ? ctx->batch_encode : false;
 }

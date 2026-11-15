@@ -1374,6 +1374,10 @@ void audition_free(audition_ctx * ctx) {
     delete ctx;
 }
 
+void audition_set_cpu_threadpool(struct audition_ctx * ctx, struct ggml_threadpool * threadpool) {
+    ggml_backend_cpu_set_threadpool(ctx->backend_cpu, threadpool);
+}
+
 
 //
 // audition processor

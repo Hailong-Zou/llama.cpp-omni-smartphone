@@ -479,6 +479,7 @@ struct ggml_threadpool {
     atomic_int n_graph;       // updated when there is work to be done (i.e each graph) holds graph and active thread counts.
     atomic_int GGML_CACHE_ALIGN n_barrier;
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
+    atomic_int GGML_CACHE_ALIGN n_barrier_sleep; // threads asleep in ggml_barrier (pools with polling level 0)
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
 
     // these are atomic as an annotation for thread-sanitizer
@@ -563,6 +564,34 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+#if defined(__linux__) && !defined(GGML_USE_OPENMP)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+// Barrier wait on pools with polling level 0: spin this long, then sleep on a futex. A futex sleep and
+// wake-up cost some tens of microseconds, so the short waits of threads that each own a core keep
+// spinning, and a thread whose peer lost its core to another thread stops burning its own core.
+#define GGML_BARRIER_SPIN_US 50
+
+static void ggml_barrier_wait_sleep(struct ggml_threadpool * tp, int n_passed) {
+    const int64_t t_end = ggml_time_us() + GGML_BARRIER_SPIN_US;
+    for (int i = 0; atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed; i++) {
+        if ((i & 63) == 63 && ggml_time_us() >= t_end) {
+            // the last thread reads n_barrier_sleep after it bumps n_barrier_passed (both seq-cst), so it
+            // either sees this sleeper and wakes it, or the check below sees the new n_barrier_passed
+            atomic_fetch_add_explicit(&tp->n_barrier_sleep, 1, memory_order_seq_cst);
+            while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_seq_cst) == n_passed) {
+                syscall(SYS_futex, &tp->n_barrier_passed, FUTEX_WAIT_PRIVATE, n_passed, NULL, NULL, 0);
+            }
+            atomic_fetch_sub_explicit(&tp->n_barrier_sleep, 1, memory_order_seq_cst);
+            return;
+        }
+        ggml_thread_cpu_relax();
+    }
+}
+#endif
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
@@ -583,10 +612,20 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 
         // exit barrier (full seq-cst fence)
         atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_seq_cst);
+#if defined(__linux__)
+        if (tp->poll == 0 && atomic_load_explicit(&tp->n_barrier_sleep, memory_order_seq_cst) > 0) {
+            syscall(SYS_futex, &tp->n_barrier_passed, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        }
+#endif
         return;
     }
 
     // wait for other threads
+#if defined(__linux__)
+    if (tp->poll == 0) {
+        ggml_barrier_wait_sleep(tp, n_passed);
+    } else
+#endif
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
         ggml_thread_cpu_relax();
     }
@@ -2574,7 +2613,7 @@ static bool ggml_thread_apply_priority(int32_t prio) {
     return true;
 }
 
-#elif defined(__gnu_linux__)
+#elif defined(__linux__)
 // TODO: this may not work on BSD, to be verified
 
 static bool ggml_thread_apply_affinity(const bool * mask) {
@@ -3236,6 +3275,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_graph          = 0;
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
+        threadpool->n_barrier_sleep  = 0;
         threadpool->current_chunk    = 0;
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;

@@ -1,4 +1,5 @@
 #include "omni-impl.h"
+#include "omni-cpu.h"
 #include "vision.h"
 #include "audition.h"
 #include "omni.h"
@@ -4202,6 +4203,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     ctx_omni->ctx_llama = ctx_llama;
     ctx_omni->model = model;
     ctx_omni->ctx_sampler = sampler;
+    if (const omni_cpu_pool * pool = omni_cpu_pool_get("llm")) {
+        llama_attach_threadpool(ctx_llama, pool->tp, pool->tp);
+    }
 
     if (use_tts && !params->tts_model.empty()) {
         print_with_timestamp("=== omni_init: loading TTS model\n");
@@ -4247,7 +4251,10 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             delete ctx_omni;
             return NULL;
         }
-        
+        if (const omni_cpu_pool * pool = omni_cpu_pool_get("tts")) {
+            llama_attach_threadpool(ctx_tts_llama, pool->tp, pool->tp);
+        }
+
         // 创建 TTS 的采样器
         // 🔧 TTS流式采样参数 - 与 Python ras_sampling 对齐：
         // Python TTSSamplingParams 默认 temperature=0.8 (modeling_minicpmo.py line 75)
@@ -4325,9 +4332,12 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         delete ctx_omni;
         return NULL;
     }
+    if (const omni_cpu_pool * pool = omni_cpu_pool_get("apm")) {
+        audition_set_cpu_threadpool(ctx_omni->ctx_audio, pool->tp);
+    }
 
     ctx_omni->n_past = 0;
-    
+
     if (media_type == 2) {
         LOG_INF("init vision....");
         const char * vision_path = ctx_omni->params->vpm_model.c_str();
@@ -4337,6 +4347,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         // 🔧 [batch encode 开关] 由 common_params 控制（默认关闭）
         if (ctx_vision) {
             vision_set_batch_encode(ctx_vision, ctx_omni->params->vpm_batch_encode);
+            if (const omni_cpu_pool * pool = omni_cpu_pool_get("vpm")) {
+                vision_set_cpu_threadpool(ctx_vision, pool->tp);
+            }
         }
 
         // Set CoreML model path if available (for vision ANE acceleration)
@@ -6331,6 +6344,7 @@ static void merge_wav_files(const std::string& output_dir, int num_chunks) {
 // ==============================================================================
 void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *params) {
     duplex_htp_set_module(DUPLEX_MOD_TTS);
+    omni_cpu_pin_thread("tts");
 
     // TTS model state
     int tts_n_past = 0;
@@ -9367,6 +9381,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
 
 // Token2Wav 线程入口函数（根据配置选择 Python 或 C++ 实现）
 void t2w_thread_func(struct omni_context * ctx_omni, common_params *params) {
+    omni_cpu_pin_thread("voc");  // the T2W thread is worker 0 of the vocoder pool
     if (ctx_omni->use_python_token2wav) {
         t2w_thread_func_python(ctx_omni, params);
     } else {
@@ -9517,6 +9532,7 @@ static void duplex_print_encoder_work(const char * name, int index, double wall_
 // ---------------------------------------------------------------------------
 static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * params) {
     print_with_timestamp("Duplex: encoder_thread started (Stage 2: VPM || APM)\n");
+    omni_cpu_pin_thread("vpm");
     DuplexPipeline * dup = ctx_omni->duplex;
     const int hidden_size = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
 
@@ -9576,6 +9592,7 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
         auto apm_task = [&]() -> double {
             if (!has_aud) return 0.0;
             duplex_htp_set_module(DUPLEX_MOD_APM);
+            omni_cpu_pin_thread("apm");  // std::async runs each frame on a new thread
             auto t0 = std::chrono::high_resolution_clock::now();
             const auto s0 = duplex_htp_stats();
             auto * audio_embeds = omni_audio_embed_make_with_filename(
@@ -10295,6 +10312,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 // ---------------------------------------------------------------------------
 static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * params) {
     duplex_htp_set_module(DUPLEX_MOD_LLM);
+    omni_cpu_pin_thread("llm");
     print_with_timestamp("Duplex: llm_thread started (strict 1:1 prefill/decode)\n");
     DuplexPipeline * dup = ctx_omni->duplex;
     const int hidden_size = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));

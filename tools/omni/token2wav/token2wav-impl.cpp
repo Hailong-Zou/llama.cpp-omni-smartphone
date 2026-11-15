@@ -25,6 +25,7 @@ typedef void (*ggml_backend_cuda_set_disable_graph_t)(ggml_backend_t backend, bo
 #endif
 #include <vector>
 #include "ggml-cpu.h"
+#include "../omni-cpu.h"
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
 #endif
@@ -6710,6 +6711,11 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
     omni_try_enable_cuda_batched_add(backend);
 
     if (!hg_backend_is_device(backend) && num_threads > 1) {
+        // persistent pinned pool (omni-cpu.h), so each window reuses the same threads
+        if (const omni_cpu_pool * pool = omni_cpu_pool_get("voc")) {
+            num_threads = pool->n_threads;
+            ggml_backend_cpu_set_threadpool(backend, pool->tp);
+        }
         ggml_backend_cpu_set_n_threads(backend, num_threads);
         std::fprintf(stderr, "voc_hg2_model: CPU backend using %d threads\n", num_threads);
     }
@@ -7862,6 +7868,11 @@ bool flowGGUFModelRunner::load_from_gguf(const std::string & encoder_gguf_path,
 void flowGGUFModelRunner::set_num_threads(int n_threads) {
     num_threads_ = n_threads > 0 ? n_threads : 1;
     if (loader_.backend_cpu()) {
+        // the DiT's CPU split uses the vocoder pool (omni-cpu.h): the T2W thread runs the two one after the other
+        if (const omni_cpu_pool * pool = omni_cpu_pool_get("voc")) {
+            num_threads_ = pool->n_threads;
+            ggml_backend_cpu_set_threadpool(loader_.backend_cpu(), pool->tp);
+        }
         ggml_backend_cpu_set_n_threads(loader_.backend_cpu(), num_threads_);
     } else if (loader_.backend() && ggml_backend_is_cpu(loader_.backend())) {
         ggml_backend_cpu_set_n_threads(loader_.backend(), num_threads_);

@@ -157,6 +157,9 @@ struct audition_ctx * audition_init(const char * fname, struct audition_context_
 
 void audition_free(struct audition_ctx * ctx);
 
+// persistent threadpool of the CPU backend (omni-cpu.h)
+void audition_set_cpu_threadpool(struct audition_ctx * ctx, struct ggml_threadpool * threadpool);
+
 int audition_n_output_tokens(const struct audition_ctx * ctx, struct audition_audio_f32 * audio);
 
 // get mel filters data from the audio model

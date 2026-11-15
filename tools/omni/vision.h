@@ -112,6 +112,9 @@ bool vision_image_batch_encode(struct vision_ctx * ctx, int n_threads, const str
 void vision_set_batch_encode(struct vision_ctx * ctx, bool enable);
 bool vision_get_batch_encode(const struct vision_ctx * ctx);
 
+// persistent threadpool of the CPU backend (omni-cpu.h)
+void vision_set_cpu_threadpool(struct vision_ctx * ctx, struct ggml_threadpool * threadpool);
+
 // CoreML / ANE support
 void vision_set_coreml_model_path(struct vision_ctx * ctx, const char * coreml_model_path);
 bool vision_coreml_warmup(struct vision_ctx * ctx);
