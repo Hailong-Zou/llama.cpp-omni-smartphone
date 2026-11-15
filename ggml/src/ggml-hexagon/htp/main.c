@@ -13,6 +13,7 @@
 #include <HAP_power.h>
 #include <HAP_ps.h>
 #include <qurt.h>
+#include <qurt_futex.h>
 #include <qurt_thread.h>
 #include <qurt_memory.h>
 #include <remote.h>
@@ -360,7 +361,7 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context);
 static void htp_error_callback(dspqueue_t queue, int error, void * context);
 
 AEEResult htp_iface_start(remote_handle64 handle, uint32 sess_id, uint64 dsp_queue_id, uint32 n_hvx, uint32 use_hmx, uint64_t max_vmem,
-                          uint32 prio, int32 * prio_err, uint32 * prio_now) {
+                          uint32 prio, int32 * prio_err, uint32 * prio_now, uint32 early_wakeup) {
     struct htp_context * ctx = (struct htp_context *) handle;
 
     if (!ctx) {
@@ -391,6 +392,8 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32 sess_id, uint64 dsp_que
     ctx->thread_id   = qurt_thread_get_id();
     ctx->thread_prio = qurt_thread_get_priority(ctx->thread_id);
     *prio_now        = ctx->thread_prio;
+
+    ctx->early_wakeup = early_wakeup;
 
     // allocate VTCM
     err = vtcm_alloc(ctx);
@@ -481,6 +484,25 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
 #endif
 
     vtcm_free(ctx);
+
+    return AEE_SUCCESS;
+}
+
+// Blocks until the packet callback has written rsp_seqn batch responses since htp_iface_start. The host sleeps
+// in this call instead of in dspqueue_read.
+AEEResult htp_iface_wait(remote_handle64 handle, uint32 rsp_seqn) {
+    struct htp_context * ctx = (struct htp_context *) handle;
+
+    // this call wakes up the host: keep its thread at the session priority, like the packet callback
+    const qurt_thread_t tid = qurt_thread_get_id();
+    if (qurt_thread_get_priority(tid) != ctx->thread_prio) {
+        qurt_thread_set_priority(tid, ctx->thread_prio);
+    }
+
+    unsigned int seqn;
+    while ((seqn = atomic_load(&ctx->rsp_seqn)) < rsp_seqn) {
+        qurt_futex_wait(&ctx->rsp_seqn, seqn);
+    }
 
     return AEE_SUCCESS;
 }
@@ -874,7 +896,7 @@ process:
         for (uint32_t i=0; i < n_ops; i++) {
             struct profile_data prof;
 
-            if (i == (n_ops-1)) {
+            if (ctx->early_wakeup && i == (n_ops-1)) {
                 // wake up the host before starting the last op
                 dspqueue_write_early_wakeup_noblock(queue, 0, 0);
             }
@@ -913,6 +935,10 @@ process:
             FARF(ERROR, "dspqueue_write failed: 0x%08x", (unsigned) err);
             break;
         }
+
+        // the response is in the queue: wake up htp_iface_wait()
+        atomic_fetch_add(&ctx->rsp_seqn, 1);
+        qurt_futex_wake(&ctx->rsp_seqn, 1);
     }
 
     // a wait that no batch followed delayed nothing on the host

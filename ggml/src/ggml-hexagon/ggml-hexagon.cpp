@@ -73,6 +73,8 @@ static int opt_opstage  = HTP_OPSTAGE_QUEUE | HTP_OPSTAGE_COMPUTE;
 static int opt_opbatch  = 1024; // max number of ops in a batch
 static int opt_opqueue  = 16;   // max number of pending batches
 static int opt_oppoll   = 0;    // polling for batch completions
+static int opt_rpcwait  = 1;    // wait for batch completions in a FastRPC call (0: in dspqueue_read, which
+                                // GGML_HEXAGON_OPPOLL applies to, with early-wakeup packets from the DSP)
 
 static std::regex* opt_opfilter = NULL; // regex of ops to not claim
 
@@ -158,6 +160,7 @@ struct ggml_hexagon_session {
     bool             valid_iface;
 
     std::atomic<int>      op_pending;
+    uint32_t              rsp_seqn;   // number of batch responses read (see htp_iface_wait)
     ggml_hexagon_opbatch* op_batch;
     ggml_hexagon_opqueue* op_queue;
 
@@ -2179,12 +2182,29 @@ void ggml_hexagon_session::flush_pending(bool all) {
         uint32_t               n_dbufs;
 
         // Read response packet from queue
-        const uint32_t timeo = opt_oppoll ? 0 : DSPQUEUE_TIMEOUT;
-        const int64_t  t0    = ggml_time_us();
-        int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
-        g_thread_stats.dsp_wait_us += ggml_time_us() - t0;
-        if (err == AEE_EEXPIRED) {
-            continue;
+        int err;
+        if (opt_rpcwait) {
+            err = dspqueue_read_noblock(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp);
+            if (err == AEE_EWOULDBLOCK) {
+                // Sleep in a synchronous FastRPC call until the DSP has written the responses we need.
+                // dspqueue_read waits on a dspsignal, and that wait can turn into a busy loop of ioctls
+                // (fastrpc_dspsignal_wait does not reset a signal that arrived with no waiter).
+                const int64_t t0 = ggml_time_us();
+                err = htp_iface_wait(this->handle, this->rsp_seqn + (all ? this->op_pending.load() : 1));
+                g_thread_stats.dsp_wait_us += ggml_time_us() - t0;
+                if (err != 0) {
+                    GGML_ABORT("ggml-hex: %s htp_iface_wait failed: 0x%08x\n", this->c_name(), (unsigned) err);
+                }
+                continue;
+            }
+        } else {
+            const uint32_t timeo = opt_oppoll ? 0 : DSPQUEUE_TIMEOUT;
+            const int64_t  t0    = ggml_time_us();
+            err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
+            g_thread_stats.dsp_wait_us += ggml_time_us() - t0;
+            if (err == AEE_EEXPIRED) {
+                continue;
+            }
         }
 
         if (err != 0) {
@@ -2207,6 +2227,7 @@ void ggml_hexagon_session::flush_pending(bool all) {
         op_queue->pop(rsp, dbuf);
 
         this->op_pending--;  // atomic dec
+        this->rsp_seqn++;
 
         if (!all) break;
     }
@@ -2288,6 +2309,7 @@ void ggml_hexagon_session::allocate(int dev_id) noexcept(false) {
     this->name       = std::string("HTP") + std::to_string(dev_id);
 
     this->op_pending  = 0;
+    this->rsp_seqn    = 0;
 
     GGML_LOG_DEBUG("ggml-hex: %s allocating new session\n", this->name.c_str());
 
@@ -2436,7 +2458,8 @@ void ggml_hexagon_session::allocate(int dev_id) noexcept(false) {
     const uint32_t prio     = opt_prio.empty() ? 0 : opt_prio[std::min<size_t>(dev_id, opt_prio.size() - 1)];
     int32_t        prio_err = 0;
     uint32_t       prio_now = 0;
-    err = htp_iface_start(this->handle, dev_id, this->queue_id, opt_nhvx, opt_use_hmx, opt_vmem, prio, &prio_err, &prio_now);
+    err = htp_iface_start(this->handle, dev_id, this->queue_id, opt_nhvx, opt_use_hmx, opt_vmem, prio, &prio_err, &prio_now,
+                          !opt_rpcwait /* early wakeup */);
     if (err != 0) {
         GGML_LOG_ERROR("ggml-hex: %s failed to start session: 0x%08x\n", this->c_name(), (unsigned) err);
         throw std::runtime_error("ggml-hex: iface start failed (see log for details)");
@@ -3956,6 +3979,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_opbatch  = getenv("GGML_HEXAGON_OPBATCH");
     const char * str_opqueue  = getenv("GGML_HEXAGON_OPQUEUE");
     const char * str_oppoll   = getenv("GGML_HEXAGON_OPPOLL");
+    const char * str_rpcwait  = getenv("GGML_HEXAGON_RPCWAIT");
     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
     const char * str_profile  = getenv("GGML_HEXAGON_PROFILE");
     const char * str_etm      = getenv("GGML_HEXAGON_ETM");
@@ -3995,6 +4019,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_opbatch   = str_opbatch  ? strtoul(str_opbatch, NULL, 0)          : opt_opbatch;
     opt_opqueue   = str_opqueue  ? strtoul(str_opqueue, NULL, 0)          : opt_opqueue;
     opt_oppoll    = str_oppoll   ? strtoul(str_oppoll,  NULL, 0)          : opt_oppoll;
+    opt_rpcwait   = str_rpcwait  ? atoi(str_rpcwait)                      : opt_rpcwait;
     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
     opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
     opt_nhvx      = str_nhvx     ? strtoul(str_nhvx, NULL, 0)             : opt_nhvx;

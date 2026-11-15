@@ -78,6 +78,9 @@ struct htp_context {
     atomic_bool            vtcm_needs_release;
     uint32_t               vtcm_wait_usec; // VTCM wait not yet reported in a batch response
 
+    bool                   early_wakeup;   // send an early-wakeup packet before the last op of a batch
+    atomic_uint            rsp_seqn;       // number of batch responses written (see htp_iface_wait)
+
     uint64_t               max_vmem;
 
     struct htp_ops_context octx;
