@@ -463,6 +463,11 @@ extern "C" {
 
     LLAMA_API void llama_detach_threadpool(struct llama_context * ctx);
 
+    // Optional: single-token ubatches build their graph with the weights of model_decode (a load of the same gguf
+    // with only the CPU device) and run all of it on the CPU backend; larger ubatches keep the context's model.
+    // Both use the context's KV cache, which must be in host-visible buffers. nullptr restores the default.
+    LLAMA_API void llama_set_decode_model(struct llama_context * ctx, const struct llama_model * model_decode);
+
     typedef void (*llama_model_set_tensor_data_t)(struct ggml_tensor * tensor, void * userdata);
 
     // Create a new model from GGUF metadata as well as a function to set the tensor data

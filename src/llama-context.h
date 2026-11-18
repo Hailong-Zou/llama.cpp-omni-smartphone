@@ -105,6 +105,8 @@ struct llama_context {
 
     void detach_threadpool();
 
+    void set_decode_model(const llama_model * model_decode);
+
     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
@@ -336,6 +338,9 @@ private:
 
     ggml_threadpool_t threadpool       = nullptr;
     ggml_threadpool_t threadpool_batch = nullptr;
+
+    // weights of single-token ubatches (llama_set_decode_model)
+    const llama_model * model_decode = nullptr;
 
     ggml_abort_callback abort_callback      = nullptr;
     void *              abort_callback_data = nullptr;

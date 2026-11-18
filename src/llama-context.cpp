@@ -1065,6 +1065,15 @@ void llama_context::detach_threadpool() {
     this->threadpool_batch = nullptr;
 }
 
+void llama_context::set_decode_model(const llama_model * model_decode) {
+    LLAMA_LOG_DEBUG("%s: call\n", __func__);
+
+    this->model_decode = model_decode;
+
+    // a reused single-token graph would keep the previous weights
+    gf_res_prev->reset();
+}
+
 void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
     LLAMA_LOG_DEBUG("%s: n_threads = %d, n_threads_batch = %d\n", __func__, n_threads, n_threads_batch);
 
@@ -1279,7 +1288,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
-        gf = model.build_graph(gparams);
+        const bool use_model_decode = model_decode && ubatch.n_tokens == 1;
+
+        gf = (use_model_decode ? *model_decode : model).build_graph(gparams);
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1287,6 +1298,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
+        }
+
+        // the decode model's weights are in CPU buffers; the KV cache views are read and written in place
+        if (use_model_decode) {
+            for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+                ggml_tensor * node = ggml_graph_node(gf, i);
+                ggml_backend_sched_set_tensor_backend(sched.get(), node, backend_cpu);
+            }
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
@@ -3512,6 +3531,10 @@ void llama_attach_threadpool(
 
 void llama_detach_threadpool(llama_context * ctx) {
     ctx->detach_threadpool();
+}
+
+void llama_set_decode_model(llama_context * ctx, const llama_model * model_decode) {
+    ctx->set_decode_model(model_decode);
 }
 
 void llama_set_n_threads(llama_context * ctx, int32_t n_threads, int32_t n_threads_batch) {
