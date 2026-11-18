@@ -606,8 +606,12 @@ static void fa_o_store_thread(unsigned int n, unsigned int i, void * data) {
             for (uint32_t d = 0; d * 32 < factx->DV_src; ++d) {
                 const HVX_Vector * in_tile = (const HVX_Vector *) (tile_row_base + d * HMX_FP16_TILE_N_ELMS);
                 HVX_VectorPair     vp      = hvx_vec_f16_to_f32_shuff(in_tile[r1 / 2]);
-                const uint32_t     n_out   = hex_smin(factx->DV_src - d * 32, 32);
-                hvx_vec_store_u(out + d * 32, n_out * sizeof(float), r1 % 2 == 0 ? Q6_V_lo_W(vp) : Q6_V_hi_W(vp));
+                const HVX_Vector   vo      = r1 % 2 == 0 ? Q6_V_lo_W(vp) : Q6_V_hi_W(vp);
+                if (factx->DV_src - d * 32 >= 32) {
+                    *(HVX_UVector *) (out + d * 32) = vo;
+                } else {
+                    hvx_vec_store_u(out + d * 32, (factx->DV_src - d * 32) * sizeof(float), vo);
+                }
             }
         } else {
             __fp16 * out = (__fp16 *) dst_row;
