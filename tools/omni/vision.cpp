@@ -929,13 +929,6 @@ private:
         return cur;
     }
 
-    // HTP matmul row limit (ggml-hexagon.cpp: src1 rows must be <= 1024, see the matmul support check).
-    // A linear-layer matmul whose activation has more rows is split into balanced blocks so that each
-    // block meets the limit; the blocks are matmul'd one by one and their outputs are joined back along
-    // the row dimension. The result has the same shape and values as a single ggml_mul_mat, so the
-    // downstream ops see no change.
-    static constexpr int64_t VISION_MATMUL_ROW_LIMIT = 1024;
-
     // Zero-pads x along ne[0] to the K of w when w was padded at load time (see load_tensors).
     // The added columns meet zero weight columns, so the matmul result does not change.
     ggml_tensor * pad_to_weight(ggml_tensor * w, ggml_tensor * x) const {
@@ -944,25 +937,7 @@ private:
 
     // w: weight [k, n]; x: activation [k, rows, d2, d3]. Returns ggml_mul_mat(w, x) = [n, rows, d2, d3].
     ggml_tensor * build_lin(ggml_tensor * w, ggml_tensor * x) const {
-        x = pad_to_weight(w, x);
-        const int64_t rows = x->ne[1];
-        if (rows <= VISION_MATMUL_ROW_LIMIT) {
-            return ggml_mul_mat(ctx0, w, x);
-        }
-        const int64_t n_chunks = (rows + VISION_MATMUL_ROW_LIMIT - 1) / VISION_MATMUL_ROW_LIMIT;
-        const int64_t base     = rows / n_chunks; // balanced: the first `rem` blocks get one extra row
-        const int64_t rem      = rows % n_chunks;
-        ggml_tensor * out = nullptr;
-        int64_t r0 = 0;
-        for (int64_t c = 0; c < n_chunks; c++) {
-            const int64_t nr = base + (c < rem ? 1 : 0);
-            ggml_tensor * xc = ggml_view_4d(ctx0, x, x->ne[0], nr, x->ne[2], x->ne[3],
-                                            x->nb[1], x->nb[2], x->nb[3], r0 * x->nb[1]);
-            ggml_tensor * yc = ggml_mul_mat(ctx0, w, xc);
-            out = out ? ggml_concat(ctx0, out, yc, 1) : yc;
-            r0 += nr;
-        }
-        return out;
+        return ggml_mul_mat(ctx0, w, pad_to_weight(w, x));
     }
 
     ggml_tensor * build_ffn(
@@ -1067,35 +1042,25 @@ private:
         const int64_t n_tokens = q_cur->ne[2];
         const int64_t n_batch  = q_cur->ne[3];
 
-        // zero-pad the head dim to a multiple of 64 (72 -> 128), the unit the HMX FA tiles
-        // head_dim in (upstream ggml-org/llama.cpp#26539 pads internally to the same size).
-        // Zero Q/K columns add nothing to QK^T and kq_scale keeps the real head dim;
-        // zero V columns only add output columns, which are dropped after the attention.
-        const int64_t d_attn = GGML_PAD(d_head, 64);
-        if (d_attn != d_head) {
-            q_cur = ggml_pad(ctx0, q_cur, d_attn - d_head, 0, 0, 0);
-            k_cur = ggml_pad(ctx0, k_cur, d_attn - d_head, 0, 0, 0);
-            v_cur = ggml_pad(ctx0, v_cur, d_attn - d_head, 0, 0, 0);
-        }
-
+        // the HMX FA zero-pads a head dim that is not a multiple of 32 (72) in VTCM
         ggml_tensor * q = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
         //cb(q, "q", il);
 
-        // flash attention takes K and V (and the mask) in F16
-        ggml_tensor * k = ggml_cast(ctx0, ggml_permute(ctx0, k_cur, 0, 2, 1, 3), GGML_TYPE_F16);
+        // flash attention takes K and V (and the mask) in F16; the cast converts whole rows of n_head * d_head values
+        auto cast_f16 = [&](ggml_tensor * t) {
+            ggml_tensor * c = ggml_cast(ctx0, ggml_reshape_2d(ctx0, t, t->ne[0] * t->ne[1], t->ne[2] * t->ne[3]), GGML_TYPE_F16);
+            return ggml_permute(ctx0, ggml_reshape_4d(ctx0, c, t->ne[0], t->ne[1], t->ne[2], t->ne[3]), 0, 2, 1, 3);
+        };
+        ggml_tensor * k = cast_f16(k_cur);
         //cb(k, "k", il);
 
-        ggml_tensor * v = ggml_cast(ctx0, ggml_permute(ctx0, v_cur, 0, 2, 1, 3), GGML_TYPE_F16);
+        ggml_tensor * v = cast_f16(v_cur);
         //cb(v, "v", il);
 
         ggml_tensor * cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
         ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
-        // cur: [d_attn, n_head, n_tokens, n_batch]
+        // cur: [d_head, n_head, n_tokens, n_batch]
 
-        if (d_attn != d_head) {
-            cur = ggml_view_4d(ctx0, cur, d_head, n_head, n_tokens, n_batch, cur->nb[1], cur->nb[2], cur->nb[3], 0);
-            cur = ggml_cont(ctx0, cur);
-        }
         if (n_batch > 1) {
             cur = ggml_reshape_3d(ctx0, cur, d_head*n_head, n_tokens, n_batch);
         } else {
