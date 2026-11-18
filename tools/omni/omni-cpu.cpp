@@ -15,9 +15,10 @@
 #include <sched.h>
 #endif
 
-// V: the vocoder (the T2W thread is worker 0, on cpu3); llm: lm_head workers on cpu4-5, the LLM thread alone on
-// cpu6; the encoder thread (VPM) and the APM thread share cpu4-5 with one worker each; the TTS-LLM on cpu7
-static const char * k_default_plan = "voc=0-3:4:strict/llm=4-6:3:strict/vpm=4-5:2/apm=4-5:2/tts=7:1";
+// V: the vocoder (the T2W thread is worker 0, on cpu3); llm: the decode (and lm_head) workers on cpu4-6, the LLM
+// thread on cpu7; the encoder thread (VPM) and the APM thread share cpu4-5 with one worker each; the TTS-LLM on
+// cpu7 (it runs after a decode chunk, so it rarely overlaps the decode)
+static const char * k_default_plan = "voc=0-3:4:strict/llm=4-7:4:strict/vpm=4-5:2/apm=4-5:2/tts=7:1";
 
 struct omni_cpu_entry {
     std::vector<int> cpus;   // ascending

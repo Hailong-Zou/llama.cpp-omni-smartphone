@@ -171,6 +171,9 @@ struct omni_context {
     // false: 外部传入的已有模型（模型复用），omni_free 时不释放
     bool owns_model = true;
 
+    // OMNI_LLM_DECODE_CPU=1：同一 gguf 只带 CPU 设备的第二份加载，单 token 的 decode 用它的权重（llama_set_decode_model）
+    struct llama_model * model_decode = NULL;
+
     // 🔧 [Length Penalty] 用于调整 EOS token 的采样概率
     // length_penalty > 1.0 会降低 EOS 概率，让模型生成更长的输出
     // length_penalty < 1.0 会增加 EOS 概率，让模型更早结束

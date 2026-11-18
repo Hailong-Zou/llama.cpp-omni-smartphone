@@ -409,6 +409,11 @@ int main(int argc, char ** argv) {
     if (const char * v = std::getenv("OMNI_T2W_DEVICE")) {
         if (*v) token2wav_device = v;
     }
+    // Hexagon 构建默认 LLM decode 在 CPU 上（omni.cpp OMNI_LLM_DECODE_CPU）：decode 受内存带宽限制，HVX 上 M=1 用不上 HMX；
+    // 放到 CPU 上把 NPU 时间让给 VPM/APM/prefill/DiT。prefill 仍在 HTP0/HTP1
+    if (ggml_backend_dev_by_name("HTP3")) {
+        setenv("OMNI_LLM_DECODE_CPU", "1", 0);
+    }
     // 环境变量里的设备名是用户输入：名字不存在就停
     auto env_device = [](const char * var, const std::string & name) {
         ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());

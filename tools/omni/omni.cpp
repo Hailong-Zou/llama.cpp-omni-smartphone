@@ -4197,6 +4197,23 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             return NULL;
         }
         ctx_omni->owns_model = true;  // 拥有模型，omni_free 时需要释放
+
+        // OMNI_LLM_DECODE_CPU=1：decode 在 CPU 上算。同一 gguf 只带 CPU 设备再加载一份（Q4_0 权重进 CPU_REPACK），
+        // 单 token 的图用它的权重、整图在 CPU 上，KV cache 仍是 HTP 缓冲里的那份（hostbuf，CPU 直接读写）；prefill 不变
+        const char * decode_cpu = getenv("OMNI_LLM_DECODE_CPU");
+        if (decode_cpu && strcmp(decode_cpu, "1") == 0) {
+            static ggml_backend_dev_t cpu_only_devices[] = { nullptr };
+            llama_model_params decode_params = common_model_params_to_llama(*params);
+            decode_params.devices      = cpu_only_devices;
+            decode_params.n_gpu_layers = 0;
+            ctx_omni->model_decode = llama_load_model_from_file(params->model.path.c_str(), decode_params);
+            if (ctx_omni->model_decode == NULL) {
+                LOG_ERR("%s: unable to load the CPU decode model\n", __func__);
+                return NULL;
+            }
+            llama_set_decode_model(ctx_llama, ctx_omni->model_decode);
+            print_with_timestamp("LLM decode: CPU (OMNI_LLM_DECODE_CPU=1)\n");
+        }
     }
     
     struct common_sampler * sampler = common_sampler_init(model, params->sampling);
@@ -4925,6 +4942,7 @@ void omni_free(struct omni_context * ctx_omni) {
     if (ctx_omni->owns_model) {
         llama_free(ctx_omni->ctx_llama);
         llama_free_model(ctx_omni->model);
+        llama_free_model(ctx_omni->model_decode);
     }
     common_sampler_free(ctx_omni->ctx_sampler);
     // delete ctx_omni->ctx_tts;
