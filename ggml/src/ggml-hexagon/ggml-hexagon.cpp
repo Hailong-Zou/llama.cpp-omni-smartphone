@@ -2668,7 +2668,8 @@ static bool ggml_hexagon_supported_mul_mat(const struct ggml_hexagon_session * s
                 return false;  // typically the lm-head which would be too large for VTCM
             }
 
-            if (ggml_nrows(src1) > 1024 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+            // the HVX path keeps all of src1 in VTCM; the HMX path (K % 256, N % 32) tiles the rows
+            if ((ggml_nrows(src1) > 1024 && (src0->ne[0] % 256 || src0->ne[1] % 32)) || src1->ne[2] != 1 || src1->ne[3] != 1) {
                 return false;  // no huge batches or broadcasting (for now)
             }
 
@@ -2683,9 +2684,7 @@ static bool ggml_hexagon_supported_mul_mat(const struct ggml_hexagon_session * s
                 GGML_LOG_DEBUG("ggml_hexagon_supported_mul_mat: permuted F16 src0 not supported\n");
                 return false;
             }
-            if (ggml_nrows(src1) > 1024) {
-                return false;  // no huge batches (for now)
-            }
+            // no row limit: the HMX path tiles the rows, and the HVX path reads src1 from DDR when it does not fit in VTCM
             break;
 
         default:
