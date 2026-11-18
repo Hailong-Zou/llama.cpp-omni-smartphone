@@ -521,45 +521,14 @@ struct audition_graph {
                         throw std::runtime_error("K cache buffer overflow - write exceeds cache bounds");
                     }
                     
-                    // K cache store
-                    ggml_tensor * k_cache_view = ggml_view_1d(ctx0, kv_cache.k_l[il], 
-                                                              n_tokens * n_state, 
-                                                              k_offset_bytes);
-                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, Kcur, k_cache_view));
-                    
-                    // V cache store (overwrite Vcur)
-                    Vcur = ggml_reshape_2d(ctx0, Vcur, n_state, n_tokens);
-                    
-                    ggml_tensor * v_cache_view = nullptr;
-                    const bool v_trans = true;
-                    
-                    if (!v_trans) {
-                        throw std::runtime_error("non-transposed V cache not supported");
-                    } else {
-                        const size_t v_offset_bytes = kv_cache.iter * n_tokens * ggml_element_size(kv_cache.v_l[il]);
-                        const size_t v_row_size = kv_cache.size * ggml_element_size(kv_cache.v_l[il]);
-                        const size_t v_cache_total_bytes = ggml_nbytes(kv_cache.v_l[il]);
-                        
-                        // LOG_INF("%s: Layer %d - V cache write: v_offset=%zu, v_row_size=%zu, v_cache_total=%zu\n",
-                        //         __func__, il, v_offset_bytes, v_row_size, v_cache_total_bytes);
-                        
-                        // Bounds check for V cache
-                        // V cache is stored as [n_audio_ctx, n_state] with transposed layout
-                        // Each row is n_state elements, and we have n_audio_ctx rows
-                        const size_t v_write_bytes = n_tokens * n_state * ggml_element_size(kv_cache.v_l[il]);
-                        if (v_offset_bytes + v_write_bytes > v_cache_total_bytes) {
-                            // LOG_ERR("%s: FATAL - V cache write would overflow! offset=%zu, write_size=%zu, cache_size=%zu\n",
-                            //         __func__, v_offset_bytes, v_write_bytes, v_cache_total_bytes);
-                            throw std::runtime_error("V cache buffer overflow - write exceeds cache bounds");
-                        }
-                        
-                        v_cache_view = ggml_view_2d(ctx0, kv_cache.v_l[il],
-                                                    n_tokens, n_state,
-                                                    v_row_size,
-                                                    v_offset_bytes);
-                        Vcur = ggml_transpose(ctx0, Vcur);
-                    }
-                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, Vcur, v_cache_view));
+                    // K and V cache store: both caches hold one F16 row of n_state per token (V is not transposed),
+                    // so each write is a same-shape F32 -> F16 copy that the HTP runs (no CPU split per layer).
+                    // The attention reads the caches after these copies (graph order).
+                    const size_t kv_row_bytes = ggml_row_size(kv_cache.k_l[il]->type, n_state);
+                    ggml_tensor * k_cache_view = ggml_view_2d(ctx0, kv_cache.k_l[il], n_state, n_tokens, kv_row_bytes, k_offset_bytes);
+                    ggml_tensor * v_cache_view = ggml_view_2d(ctx0, kv_cache.v_l[il], n_state, n_tokens, kv_row_bytes, k_offset_bytes);
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, Kcur, n_state, n_tokens), k_cache_view));
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, Vcur, n_state, n_tokens), v_cache_view));
                 }
                 
                 // Step 2: create K and V views for attention
@@ -595,32 +564,12 @@ struct audition_graph {
                                      ggml_row_size(kv_cache.k_l[il]->type, n_state_head),
                                      0);
                     
-                    // V cache: physical layout uses transposed storage with row stride = kv_cache.size
-                    // 读取时stride必须与存储时一致！
-                    // 存储时: v_cache_view row_stride = kv_cache.size * elem_size
-                    // 所以读取时也要用同样的stride
-                    const size_t v_read_row_stride = kv_cache.size * ggml_element_size(kv_cache.v_l[il]);
-                    ggml_tensor * V_2d = ggml_view_2d(ctx0, kv_cache.v_l[il],
-                        safe_total_tokens, n_state,
-                        v_read_row_stride,  // row stride 必须与存储时一致
-                        0);  // offset (start from beginning)
-                    
-                    // 关键修复：V_2d是 [T, S]，但内存按T方向连续存储
-                    // 需要先transpose成 [S, T] 并cont，才能正确reshape成 [D, H, T]
-                    // 1. V_2d [T, S] -> transpose -> [S, T] (non-contiguous view)
-                    // 2. cont -> [S, T] contiguous (内存按S方向连续)
-                    // 3. reshape -> [D, H, T] 其中 S = D*H
-                    ggml_tensor * V_2d_t = ggml_cont(ctx0, ggml_transpose(ctx0, V_2d));
-                    // V_2d_t: [n_state, safe_total_tokens] contiguous
-                    
-                    // Reshape from [n_state, safe_total_tokens] to [n_state_head, n_head, safe_total_tokens]
-                    ggml_tensor * V_3d = ggml_reshape_3d(ctx0, V_2d_t, n_state_head, n_head, safe_total_tokens);
-                    // V_3d: [D, H, T] 其中 (d, h, t) 对应原始 V_2d[t, d + h*D]
-                    
-                    // Permute to [n_state_head, safe_total_tokens, n_head] (the flash attention V layout, as K);
-                    // the cache is already F16
-                    V = ggml_permute(ctx0, V_3d, 0, 2, 1, 3);
-                    // V: [D, T, H]
+                    // V cache: same layout as the K cache, so the same [D, T, H] view is the flash attention V
+                    V = ggml_view_3d(ctx0, kv_cache.v_l[il],
+                                     n_state_head, safe_total_tokens, n_head,
+                                     ggml_row_size(kv_cache.v_l[il]->type, n_state),
+                                     ggml_row_size(kv_cache.v_l[il]->type, n_state_head),
+                                     0);
 
                 } else {
                     // KV cache not initialized, only use current K and V
@@ -1696,7 +1645,7 @@ void audition_whisper_init_kv_cache(struct audition_ctx * ctx, int n_state, int 
     
     // Allocate K and V tensors for each layer
     // K cache: [n_state, n_audio_ctx] for each layer
-    // V cache: [n_audio_ctx, n_state] for each layer (transposed for efficient access)
+    // V cache: [n_state, n_audio_ctx] for each layer (same layout as K, not transposed)
     kv_cache.k_l.reserve(n_layer);
     kv_cache.v_l.reserve(n_layer);
     
