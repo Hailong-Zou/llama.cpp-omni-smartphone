@@ -1213,6 +1213,7 @@ struct audition_model_loader {
                         size / 1024.0 / 1024.0);
             }
         }
+        LOG_INF("%s: graph splits = %d\n", __func__, ggml_backend_sched_get_n_splits(ctx_audition.sched.get()));
     }
 
     void get_bool(const std::string & key, bool & output, bool required = true) {
