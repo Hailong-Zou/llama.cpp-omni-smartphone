@@ -303,7 +303,8 @@ struct hmx_fa_context {
     float        m0, m1;
 
     // Dimensions
-    uint32_t     DK, DV;
+    uint32_t     DK, DV;      // head dims in VTCM (zero-padded to a multiple of 32)
+    uint32_t     DV_src;      // V head dim in DDR (the dst row width)
     uint32_t     n_kv;        // kv_len
     uint32_t     n_kv_heads;  // number of KV heads
     uint32_t     n_heads;     // number of Q heads
@@ -595,14 +596,11 @@ static void fa_o_store_thread(unsigned int n, unsigned int i, void * data) {
 
         if (factx->is_dst_fp32) {
             float * out = (float *) dst_row;
-            for (uint32_t d = 0; d < DV / 32; ++d) {
+            for (uint32_t d = 0; d * 32 < factx->DV_src; ++d) {
                 const HVX_Vector * in_tile = (const HVX_Vector *) (tile_row_base + d * HMX_FP16_TILE_N_ELMS);
                 HVX_VectorPair     vp      = hvx_vec_f16_to_f32_shuff(in_tile[r1 / 2]);
-                if (r1 % 2 == 0) {
-                    *(HVX_UVector *) (out + d * 32) = Q6_V_lo_W(vp);
-                } else {
-                    *(HVX_UVector *) (out + d * 32) = Q6_V_hi_W(vp);
-                }
+                const uint32_t     n_out   = hex_smin(factx->DV_src - d * 32, 32);
+                hvx_vec_store_u(out + d * 32, n_out * sizeof(float), r1 % 2 == 0 ? Q6_V_lo_W(vp) : Q6_V_hi_W(vp));
             }
         } else {
             __fp16 * out = (__fp16 *) dst_row;
@@ -1255,17 +1253,19 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
     const uint32_t nev0 = v->ne[0];  // head_dim (DV)
 
-    const uint32_t DK = neq0;
-    const uint32_t DV = nev0;
-
-    // HMX requires head_dim to be multiple of 32
-    if (DK % 32 != 0 || DV % 32 != 0) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
+    // HMX tiles the head dims in units of 32. Other head dims (72) are zero-padded to a multiple of 64 in
+    // VTCM: zero Q/K columns add nothing to QK^T, and zero V columns only add O columns that the O store drops.
+    const uint32_t DK = neq0 % 32 ? hex_round_up(neq0, 64) : neq0;
+    const uint32_t DV = nev0 % 32 ? hex_round_up(nev0, 64) : nev0;
 
     // GQA factor
     const uint32_t n_kv_heads = k->ne[2];
     const uint32_t G          = neq2 / n_kv_heads;
+
+    // padded rows need one Q head per DMA row (untransposed Q, G == 1) and the F32 O store
+    if ((DK != neq0 || DV != nev0) && (G != 1 || q->nb[1] < q->nb[2] || dst->type != HTP_TYPE_F32)) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
 
     // Thread count for multi-thread HVX phases
     const uint32_t n_threads = octx->n_threads;
@@ -1293,6 +1293,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.n_threads      = n_threads;
     factx.DK             = DK;
     factx.DV             = DV;
+    factx.DV_src         = nev0;
     factx.n_kv           = nek1;
     factx.n_kv_heads     = n_kv_heads;
     factx.n_heads        = neq2;
@@ -1340,10 +1341,10 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.m1          = powf(2.0f, -(max_bias / 2.0f) / factx.n_head_log2);
 
     // ======== VTCM allocation (GQA-aware) ========
-    const size_t size_k_row        = DK * sizeof(__fp16);
-    const size_t size_v_row        = DV * sizeof(__fp16);
-    const size_t size_k_row_padded = hex_round_up(size_k_row, 128);
-    const size_t size_v_row_padded = hex_round_up(size_v_row, 128);
+    const size_t size_k_row        = nek0 * sizeof(__fp16);  // bytes per K/V row in DDR
+    const size_t size_v_row        = nev0 * sizeof(__fp16);
+    const size_t size_k_row_padded = hex_round_up(DK * sizeof(__fp16), 128);
+    const size_t size_v_row_padded = hex_round_up(DV * sizeof(__fp16), 128);
 
     const size_t q_tile_bytes  = hex_align_up(g_br * DK * sizeof(__fp16), 4096);
     const size_t o_tile_bytes  = hex_align_up(g_br * DV * sizeof(__fp16), 4096);
@@ -1391,6 +1392,15 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
+    // the Q and K/V DMAs fill only the first neq0 / nev0 columns of each row: the padding stays zero
+    if (DK != neq0 || DV != nev0) {
+        hvx_splat_u8_a(factx.vtcm_q_dma, 0, q_dma_bytes);
+        hvx_splat_u8_a(factx.vtcm_k_fp16[0], 0, k_dma_bytes);
+        hvx_splat_u8_a(factx.vtcm_k_fp16[1], 0, k_dma_bytes);
+        hvx_splat_u8_a(factx.vtcm_v_fp16[0], 0, v_dma_bytes);
+        hvx_splat_u8_a(factx.vtcm_v_fp16[1], 0, v_dma_bytes);
+    }
+
     // ======== Initialize HMX output scales ========
     // Identity scale (1.0) for O updates and normalization
     hmx_init_column_scales(factx.vtcm_hmx_scales_id, Q6_V_vsplat_R(0x3c00)); // 1.0
@@ -1434,6 +1444,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     const bool   q_transposed             = q->nb[1] < q->nb[2];
     const size_t q_src_stride             = q_transposed ? q->nb[2] : q->nb[1];
     const size_t q_row_bytes_untransposed = G * DK * qo_element_size;
+    const size_t q_copy_bytes_untransposed = G * neq0 * qo_element_size;  // bytes per row in DDR
     const size_t q_row_bytes_trans_factor = DK * qo_element_size;
 
     // ======== HMX lock strategy ========
@@ -1467,10 +1478,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                 {
                     const uint8_t * q_ptr = (const uint8_t *) q->data + q_start * q->nb[1] + (kv_head * G) * q->nb[2] +
                                             ib3 * q->nb[3];
-                    const size_t q_row_bytes = q_transposed ? n_q_rows * q_row_bytes_trans_factor : q_row_bytes_untransposed;
-                    const size_t q_n_rows    = q_transposed ? G : n_q_rows;
+                    const size_t q_row_bytes  = q_transposed ? n_q_rows * q_row_bytes_trans_factor : q_row_bytes_untransposed;
+                    const size_t q_copy_bytes = q_transposed ? q_row_bytes : q_copy_bytes_untransposed;
+                    const size_t q_n_rows     = q_transposed ? G : n_q_rows;
                     dma_queue_push(dma, dma_make_ptr(factx.vtcm_q_dma, q_ptr), q_row_bytes,
-                                   hex_smax(q_src_stride, q_row_bytes), q_row_bytes, q_n_rows);
+                                   hex_smax(q_src_stride, q_copy_bytes), q_copy_bytes, q_n_rows);
                     dma_queue_pop(dma);  // blocks until Q is loaded
                 }
                 if (n_rows_g < g_br) {
