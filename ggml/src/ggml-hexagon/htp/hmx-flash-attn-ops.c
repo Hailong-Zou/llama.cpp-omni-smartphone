@@ -138,7 +138,8 @@ static int hmx_fa_find_chunk_size(size_t * Br_out,
                                   size_t   kv_len,
                                   size_t   vtcm_budget,
                                   size_t   n_threads,
-                                  size_t   q_elem_size) {
+                                  size_t   q_elem_size,
+                                  bool     round_up_bc) {
     const size_t T       = HMX_FP16_TILE_N_ROWS;  // 32
     const size_t br_unit = hmx_ceil_div(T, gqa_factor);
     // Bc must be a multiple of 64 so that n_tiles_per_bc is even.  The softmax
@@ -168,8 +169,15 @@ static int hmx_fa_find_chunk_size(size_t * Br_out,
     // Pipeline constraint: cap Bc so n_kv_blocks >= FA_MIN_KV_BLOCKS.
     // Only relax when kv_len is too short to form enough blocks.
     const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_threads >= 2);
-    const size_t Bc_limit     = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
+    size_t       Bc_limit     = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
                                                (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
+    // round_up_bc: the largest Bc that still gives FA_MIN_KV_BLOCKS blocks (1032: 384 x 3 instead of 320 x 4)
+    if (can_pipeline && round_up_bc) {
+        const size_t bc_up = hex_align_up(hmx_ceil_div(kv_len, FA_MIN_KV_BLOCKS), bc_unit);
+        if (hmx_ceil_div(kv_len, bc_up) >= FA_MIN_KV_BLOCKS) {
+            Bc_limit = bc_up;
+        }
+    }
     // Cost coefficients calibrated from profiling
     const size_t c_q_fixed    = 1400;  // per-Q-block: q_load + epilogue o_update + o_norm + o_store
     const size_t c_iter_fixed = 200;   // per-KV-iter: HMX queue push/pop + DMA pop + barriers
@@ -1403,8 +1411,10 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // Compute dynamic block sizes (GQA-aware, accounting for per-thread row bufs)
     size_t       Br, Bc;
     const size_t vtcm_budget = ctx->vtcm_size;
+    // unmasked attention with a padded head dim (the vision encoder): fewer, larger KV blocks; the masked
+    // LLM attention keeps its blocks
     if (hmx_fa_find_chunk_size(&Br, &Bc, G, DK, DV, neq1, nek1, vtcm_budget, n_threads,
-                               q->type == HTP_TYPE_F32 ? sizeof(float) : sizeof(__fp16)) != 0) {
+                               q->type == HTP_TYPE_F32 ? sizeof(float) : sizeof(__fp16), mask == NULL && DK != neq0) != 0) {
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
