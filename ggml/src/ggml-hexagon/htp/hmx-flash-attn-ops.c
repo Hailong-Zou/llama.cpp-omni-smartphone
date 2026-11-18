@@ -92,6 +92,9 @@ static inline HVX_Vector hvx_exp2_hf(HVX_Vector x_v) {
     const HVX_Vector zero_v    = Q6_V_vzero();
     const HVX_Vector half_hf_v = Q6_Vh_vsplat_R(0x3800);  // fp16 0.5
 
+    // exp2(x) is 0 in fp16 below -24; the clamp keeps -inf (masked or padding scores) out of the int16 k
+    x_v = Q6_Vhf_vmax_VhfVhf(x_v, Q6_Vh_vsplat_R(0xcf80));  // fp16 -30.0
+
     // k = round_toward_neg_inf(x);  f = (float)k;  frac = x - f
     HVX_Vector x_minus_half = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(x_v, half_hf_v));
     HVX_Vector k_v          = Q6_Vh_equals_Vhf(x_minus_half);  // truncate to int16
@@ -293,6 +296,7 @@ static const int16_t d_tile_scatter_offsets[64] __attribute__((aligned(128))) = 
 struct hmx_fa_context {
     const struct htp_ops_context * octx;
     bool         use_pipeline;  // true when n_kv_blocks >= FA_MIN_KV_BLOCKS && n_threads >= 2
+    bool         exp2_hf;       // softmax with the FP16 exp2 polynomial (log2(e) is in scale)
     uint32_t     n_threads;
 
     // Op parameters
@@ -736,9 +740,9 @@ static void fa_softmax_thread(unsigned int n, unsigned int i, void * data) {
                 // of qk_scale in this configuration (see scale setup) so tanh sees
                 // the physical QK/(√d·c) argument.
                 float cap = factx->logit_softcap;
-#ifdef HMX_FA_USE_EXP2_HF
-                cap *= 1.44269504f;  // log2(e)
-#endif
+                if (factx->exp2_hf) {
+                    cap *= 1.44269504f;  // log2(e)
+                }
                 const HVX_Vector v_cap = hvx_vec_splat_f32(cap);
                 for (size_t c = 0; c < kv_rows; c += 64) {
                     size_t ci = c / 64;
@@ -891,33 +895,28 @@ static void fa_softmax_thread(unsigned int n, unsigned int i, void * data) {
             HVX_Vector       v_p_rowsum0 = v_zero;
             HVX_Vector       v_p_rowsum1 = v_zero;
 
-#ifdef HMX_FA_USE_EXP2_HF
-            // FP16 exp2 polynomial path (matches htp-ops-lib flash_attn.c):
-            // P = exp2(S - m_new)
             for (size_t c = 0; c < kv_rows; c += 64) {
                 size_t     ci           = c / 64;
                 HVX_Vector v_s_minus_m0 = Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci], v_dup_m0);
                 HVX_Vector v_s_minus_m1 = Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci], v_dup_m1);
 
-                HVX_Vector v_p_row0_hf  = hvx_exp2_hf(Q6_Vhf_equals_Vqf16(v_s_minus_m0));
-                HVX_Vector v_p_row1_hf  = hvx_exp2_hf(Q6_Vhf_equals_Vqf16(v_s_minus_m1));
-#else
-            // F32 exp path: qf16 → f32 → exp → f32 → f16.  Higher precision,
-            for (size_t c = 0; c < kv_rows; c += 64) {
-                size_t     ci           = c / 64;
-                HVX_Vector v_s_minus_m0 = Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci], v_dup_m0);
-                HVX_Vector v_s_minus_m1 = Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci], v_dup_m1);
+                HVX_Vector v_p_row0_hf, v_p_row1_hf;
+                if (factx->exp2_hf) {
+                    // FP16 exp2 polynomial path (matches htp-ops-lib flash_attn.c): P = exp2(S - m_new)
+                    v_p_row0_hf = hvx_exp2_hf(Q6_Vhf_equals_Vqf16(v_s_minus_m0));
+                    v_p_row1_hf = hvx_exp2_hf(Q6_Vhf_equals_Vqf16(v_s_minus_m1));
+                } else {
+                    // F32 exp path: qf16 → f32 → exp → f32 → f16.  Higher precision,
+                    HVX_VectorPair vp0   = hvx_vec_f16_to_f32_shuff(Q6_Vhf_equals_Vqf16(v_s_minus_m0));
+                    HVX_Vector     p0_lo = hvx_vec_exp_f32(Q6_V_lo_W(vp0));
+                    HVX_Vector     p0_hi = hvx_vec_exp_f32(Q6_V_hi_W(vp0));
+                    v_p_row0_hf          = hvx_vec_f32_to_f16_shuff(p0_lo, p0_hi);
 
-                HVX_VectorPair vp0         = hvx_vec_f16_to_f32_shuff(Q6_Vhf_equals_Vqf16(v_s_minus_m0));
-                HVX_Vector     p0_lo       = hvx_vec_exp_f32(Q6_V_lo_W(vp0));
-                HVX_Vector     p0_hi       = hvx_vec_exp_f32(Q6_V_hi_W(vp0));
-                HVX_Vector     v_p_row0_hf = hvx_vec_f32_to_f16_shuff(p0_lo, p0_hi);
-
-                HVX_VectorPair vp1         = hvx_vec_f16_to_f32_shuff(Q6_Vhf_equals_Vqf16(v_s_minus_m1));
-                HVX_Vector     p1_lo       = hvx_vec_exp_f32(Q6_V_lo_W(vp1));
-                HVX_Vector     p1_hi       = hvx_vec_exp_f32(Q6_V_hi_W(vp1));
-                HVX_Vector     v_p_row1_hf = hvx_vec_f32_to_f16_shuff(p1_lo, p1_hi);
-#endif
+                    HVX_VectorPair vp1   = hvx_vec_f16_to_f32_shuff(Q6_Vhf_equals_Vqf16(v_s_minus_m1));
+                    HVX_Vector     p1_lo = hvx_vec_exp_f32(Q6_V_lo_W(vp1));
+                    HVX_Vector     p1_hi = hvx_vec_exp_f32(Q6_V_hi_W(vp1));
+                    v_p_row1_hf          = hvx_vec_f32_to_f16_shuff(p1_lo, p1_hi);
+                }
                 // Write P to tile format.  Dual-tile pattern assumes Bc is a
                 // multiple of 64 (enforced by bc_unit=64 in hmx_fa_find_chunk_size),
                 // so both tile halves are always in the current r0 block.
@@ -978,15 +977,16 @@ static __attribute__((noinline)) void fa_ml_update_and_build_d(struct hmx_fa_con
         HVX_Vector v_m_curr = Q6_Vhf_vmax_VhfVhf(v_m_prev, factx->vtcm_s_rowmax[i]);
         HVX_Vector v_m_diff = Q6_Vqf16_vsub_VhfVhf(v_m_prev, v_m_curr);
 
-#ifdef HMX_FA_USE_EXP2_HF
-        // Base-2 path: must match P = exp2(S - m_new) in fa_softmax_thread.
-        HVX_Vector v_exp_m_diff      = hvx_exp2_hf(Q6_Vhf_equals_Vqf16(v_m_diff));
-#else
-        HVX_VectorPair vp_diff       = hvx_vec_f16_to_f32_shuff(Q6_Vhf_equals_Vqf16(v_m_diff));
-        HVX_Vector     exp_lo        = hvx_vec_exp_f32(Q6_V_lo_W(vp_diff));
-        HVX_Vector     exp_hi        = hvx_vec_exp_f32(Q6_V_hi_W(vp_diff));
-        HVX_Vector     v_exp_m_diff  = hvx_vec_f32_to_f16_shuff(exp_lo, exp_hi);
-#endif
+        HVX_Vector v_exp_m_diff;
+        if (factx->exp2_hf) {
+            // Base-2 path: must match P = exp2(S - m_new) in fa_softmax_thread.
+            v_exp_m_diff = hvx_exp2_hf(Q6_Vhf_equals_Vqf16(v_m_diff));
+        } else {
+            HVX_VectorPair vp_diff = hvx_vec_f16_to_f32_shuff(Q6_Vhf_equals_Vqf16(v_m_diff));
+            HVX_Vector     exp_lo  = hvx_vec_exp_f32(Q6_V_lo_W(vp_diff));
+            HVX_Vector     exp_hi  = hvx_vec_exp_f32(Q6_V_hi_W(vp_diff));
+            v_exp_m_diff           = hvx_vec_f32_to_f16_shuff(exp_lo, exp_hi);
+        }
 
         HVX_Vector v_l_curr = Q6_Vqf16_vmpy_Vqf16Vhf(factx->vtcm_l_vec[i], v_exp_m_diff);
         v_l_curr            = Q6_Vqf16_vadd_Vqf16Vhf(v_l_curr, factx->vtcm_p_rowsum[i]);
@@ -1318,7 +1318,14 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
         scale /= logit_softcap;
     }
 
+    // The FP16 exp2 softmax: with HMX_FA_USE_EXP2_HF, and for unmasked attention with a padded head dim
+    // (the vision encoder). The masked LLM attention keeps the F32 exp.
 #ifdef HMX_FA_USE_EXP2_HF
+    factx.exp2_hf = true;
+#else
+    factx.exp2_hf = mask == NULL && DK != neq0 && max_bias == 0.0f && logit_softcap == 0.0f;
+#endif
+
     // Pre-bake log2(e) into qk_scale so HMX-produced S tiles are in log2(e)-scaled
     // space.  Then exp2(S - m) in the softmax equals base-e exp((S - m) / log2(e)),
     // preserving ggml's base-e softmax semantics.  Matches htp-ops-lib flash_attn.c.
@@ -1327,10 +1334,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // the tanh argument and shift the softcap knee from x≈c to x≈c/log2(e), giving
     // numerically wrong softcapped values.  Instead fold log2(e) into the post-tanh
     // multiplier (see softcap block: v_cap absorbs log2(e)).
-    if (logit_softcap == 0.0f) {
+    if (factx.exp2_hf && logit_softcap == 0.0f) {
         scale *= 1.44269504f;  // log2(e)
     }
-#endif
 
     factx.scale         = scale;
     factx.max_bias      = max_bias;
