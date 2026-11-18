@@ -164,8 +164,8 @@ static int hmx_fa_find_chunk_size(size_t * Br_out,
     }
     const size_t usable = vtcm_budget - overhead;
 
-    // Br_max: largest Br aligned to br_unit that does not exceed qo_len.
-    const size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
+    // Br_max: one Q block for all of qo_len (the last Q tile rows are padding)
+    const size_t Br_max = hex_align_up(qo_len, br_unit);
 
     // Pipeline constraint: cap Bc so n_kv_blocks >= FA_MIN_KV_BLOCKS.
     // Only relax when kv_len is too short to form enough blocks.
