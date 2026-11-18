@@ -3315,10 +3315,10 @@ static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
 
     HEX_VERBOSE("ggml-hex: %s synchronize\n", sess->c_name());
 
-    ggml_hexagon_op_lock lock(sess);
-
-    // Wait until all pending ops complete
-    sess->flush();
+    // Nothing to wait for: graph_compute is the only place that queues ops, and it flushes them all before it
+    // releases op_mutex. Taking op_mutex here would only wait for other contexts on the same session (for example
+    // a CPU decode in llama_synchronize or in a scheduler re-allocation, for APM on HTP1).
+    GGML_UNUSED(sess);
 }
 
 static std::vector<int> ggml_hexagon_graph_optimize_reorder(const std::vector<htp_opnode> & nodes) {
