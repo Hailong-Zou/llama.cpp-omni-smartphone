@@ -220,6 +220,11 @@ struct vision_ctx {
     // CoreML / ANE model path
     std::string coreml_model_path;
 
+    // resampler sincos position table (pos_embed input) of the last pos_w x pos_h, reused for the same size
+    std::vector<float> pos_embed_cache;
+    int pos_embed_w = 0;
+    int pos_embed_h = 0;
+
     ggml_backend_sched_ptr sched;
 
     // for debugging
@@ -873,13 +878,14 @@ private:
     // returns tensor with shape [n_embd, n_patches] (batch=1) or [n_embd, n_patches, batch_size] (batch>1)
     ggml_tensor * build_inp() {
         ggml_tensor * inp_raw = build_inp_raw();
-        ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+        // conv2d with stride == kernel size as one matmul: im2col only regroups the pixels, and with the
+        // weight as src0 the result is [n_embd, n_patches] without a transpose
+        ggml_tensor * patches = ggml_im2col(ctx0, model.patch_embeddings, inp_raw, patch_size, patch_size, 0, 0, 1, 1, true, GGML_TYPE_F32);
+        patches = ggml_reshape_2d(ctx0, patches, patches->ne[0], patches->ne[1] * patches->ne[2] * patches->ne[3]);
+        ggml_tensor * inp = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, model.patch_embeddings, patches->ne[0], n_embd), patches);
         if (batch_size > 1) {
-            inp = ggml_reshape_3d(ctx0, inp, n_patches, n_embd, batch_size);
-        } else {
-            inp = ggml_reshape_2d(ctx0, inp, n_patches, n_embd);
+            inp = ggml_reshape_3d(ctx0, inp, n_embd, n_patches, batch_size);
         }
-        inp = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
         if (model.patch_bias) {
             inp = ggml_add(ctx0, inp, model.patch_bias);
             cb(inp, "patch_bias", -1);
@@ -1526,6 +1532,13 @@ struct vision_model_loader {
                 }
                 pad_weight(layer.ff_down_w, layer.ff_up_w->ne[1], 1);
             }
+            // the learned position table is read by GET_ROWS, which the HTP runs only on F32: it is stored
+            // as F32 and dequantized when it is loaded (see below)
+            if (model.position_embeddings && ggml_is_quantized(model.position_embeddings->type)) {
+                model.position_embeddings->type  = GGML_TYPE_F32;
+                model.position_embeddings->nb[0] = sizeof(float);
+                set_shape(model.position_embeddings, model.position_embeddings->ne[0], model.position_embeddings->ne[1]);
+            }
             if (model.model_type == MiniCPM_o) {
                 // mm_model_proj keeps its shape: its ne[0] is the projector width (vision_n_mmproj_embd)
                 pad_weight(model.mm_model_kv_proj,  0, 1);
@@ -1579,7 +1592,14 @@ struct vision_model_loader {
                     throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                 }
                 size_t num_bytes = ggml_nbytes(cur);
-                if (num_bytes != ggml_nbytes(t)) {
+                if (cur->type != t->type) {
+                    // stored as F32 (see above): dequantize the file data
+                    read_buf.resize(ggml_nbytes(t));
+                    fin.read(reinterpret_cast<char *>(read_buf.data()), read_buf.size());
+                    std::vector<float> f32(ggml_nelements(t));
+                    ggml_get_type_traits(t->type)->to_float(read_buf.data(), f32.data(), f32.size());
+                    ggml_backend_tensor_set(cur, f32.data(), 0, num_bytes);
+                } else if (num_bytes != ggml_nbytes(t)) {
                     // zero-padded tensor (see above): copy each file row to the start of a padded row
                     const size_t src_row = ggml_row_size(t->type, t->ne[0]);
                     const size_t dst_row = ggml_row_size(cur->type, cur->ne[0]);
@@ -2547,17 +2567,21 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
 
                 int embed_dim = vision_n_mmproj_embd(ctx);
 
-                auto pos_embed_t = get_2d_sincos_pos_embed(embed_dim, std::make_pair(pos_w, pos_h));
+                if (ctx->pos_embed_w != pos_w || ctx->pos_embed_h != pos_h) {
+                    auto pos_embed_t = get_2d_sincos_pos_embed(embed_dim, std::make_pair(pos_w, pos_h));
 
-                // pos_embed is [embed_dim, n_pos, 1] — same for all batch elements (broadcast)
-                std::vector<float> pos_embed(embed_dim * pos_w * pos_h);
-                for(int i = 0; i < pos_w * pos_h; ++i){
-                    for(int j = 0; j < embed_dim; ++j){
-                        pos_embed[i * embed_dim + j] = pos_embed_t[i][j];
+                    // pos_embed is [embed_dim, n_pos, 1] — same for all batch elements (broadcast)
+                    ctx->pos_embed_cache.resize(embed_dim * pos_w * pos_h);
+                    for(int i = 0; i < pos_w * pos_h; ++i){
+                        for(int j = 0; j < embed_dim; ++j){
+                            ctx->pos_embed_cache[i * embed_dim + j] = pos_embed_t[i][j];
+                        }
                     }
+                    ctx->pos_embed_w = pos_w;
+                    ctx->pos_embed_h = pos_h;
                 }
 
-                set_input_f32("pos_embed", pos_embed);
+                set_input_f32("pos_embed", ctx->pos_embed_cache);
             } break;
         case MiniCPM_o_4_6:
             {
