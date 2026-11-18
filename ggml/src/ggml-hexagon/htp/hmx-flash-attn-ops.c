@@ -1628,7 +1628,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                 // ---- Initialize per-block state ----
                 hvx_splat_u8_a(factx.vtcm_l_vec,   0,      col_vec_bytes);
-                hvx_splat_u8_a(factx.vtcm_d_tiles, 0,      d_tile_bytes);
+                // D is read only on its diagonal tiles (build_D writes their diagonals)
+                for (size_t t = 0; t < n_row_tiles; ++t) {
+                    hvx_splat_u8_a(factx.vtcm_d_tiles + t * (n_row_tiles_g_br + 1) * HMX_FP16_TILE_N_ELMS, 0,
+                                   HMX_FP16_TILE_SIZE);
+                }
                 hvx_splat_u16_a(factx.vtcm_m_vec,  0xfbff, col_vec_bytes/2);
 
                 __fp16 * o_tile_prev = factx.vtcm_o_tiles[0];
