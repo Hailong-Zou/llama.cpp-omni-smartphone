@@ -31,6 +31,7 @@ typedef void (*ggml_backend_cuda_set_disable_graph_t)(ggml_backend_t backend, bo
 #endif
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -5313,6 +5314,74 @@ static void hg_pack_deconv_weights(hg2_deconv_cpu & c, const ggml_tensor * w, in
     }
 }
 
+// iSTFT of the conv_post output [TT, 18] on the CPU: magnitude min(exp(m), 100), phase sin(p), inverse real DFT
+// (n_fft 16) of each frame times the Hann window, overlap-add with hop 4, divided by the overlap-added squared window,
+// the pad trimmed, clamped to the audio limit. Each thread computes the frames under its output range.
+static void hg_istft_cpu_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    constexpr int N = hg2_stft16_params::HG2_N_FFT, F = hg2_stft16_params::HG2_F, HOP = hg2_stft16_params::HG2_HOP;
+    constexpr int PAD = hg2_stft16_params::HG2_PAD;
+    const float   limit = *(const float *) userdata;
+    const float * post  = (const float *) dst->src[0]->data;
+    const int     TT    = (int) dst->src[0]->ne[0];
+    const int     T     = (int) dst->ne[0];
+    static float  win[N], win2[N], cs[F][N], sn[F][N], nyq[N];
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (int n = 0; n < N; ++n) {
+            win[n]  = 0.5f - 0.5f * std::cos(2.0f * float(M_PI) * float(n) / float(N));
+            win2[n] = win[n] * win[n];
+            nyq[n]  = std::cos(float(M_PI) * float(n));
+            for (int k = 0; k < F; ++k) {
+                const float ang = (2.0f * float(M_PI) / float(N)) * float(k) * float(n);
+                cs[k][n]        = std::cos(ang);
+                sn[k][n]        = std::sin(ang);
+            }
+        }
+    });
+    const int i_beg = PAD + T * ith / nth;  // positions in the untrimmed overlap-add output
+    const int i_end = PAD + T * (ith + 1) / nth;
+    const int f_beg = i_beg >= N - 1 ? (i_beg - (N - 1) + HOP - 1) / HOP : 0;
+    const int f_end = std::min(TT, (i_end - 1) / HOP + 1);
+    thread_local std::vector<float> fr;
+    fr.resize((size_t) std::max(0, f_end - f_beg) * N);
+    for (int f = f_beg; f < f_end; ++f) {
+        float re[F], im[F];
+        for (int k = 0; k < F; ++k) {
+            const float mag = std::min(std::exp(post[(size_t) k * TT + f]), 1e2f);
+            const float ph  = std::sin(post[(size_t) (F + k) * TT + f]);
+            re[k]           = mag * std::cos(ph);
+            im[k]           = mag * std::sin(ph);
+        }
+        float * o = fr.data() + (size_t) (f - f_beg) * N;
+        for (int n = 0; n < N; ++n) {
+            float sc = 0.0f, ss = 0.0f;
+            for (int k = 1; k < F - 1; ++k) {
+                sc += re[k] * cs[k][n];
+                ss += im[k] * sn[k][n];
+            }
+            o[n] = (re[0] + re[F - 1] * nyq[n] + (sc - ss) * 2.0f) * (1.0f / float(N)) * win[n];
+        }
+    }
+    float * y = (float *) dst->data;
+    for (int i = i_beg; i < i_end; ++i) {
+        float     acc = 0.0f, ws = 0.0f;
+        const int fa  = std::max(f_beg, i >= N - 1 ? (i - (N - 1) + HOP - 1) / HOP : 0);
+        const int fb  = std::min(f_end - 1, i / HOP);
+        for (int f = fa; f <= fb; ++f) {
+            acc += fr[(size_t) (f - f_beg) * N + (i - f * HOP)];
+            ws += win2[i - f * HOP];
+        }
+        y[i - PAD] = std::min(std::max(acc / std::max(ws, 1e-8f), -limit), limit);
+    }
+}
+
+static ggml_tensor * hg_istft_cpu(ggml_context * ctx, ggml_tensor * post_tcb, const float * audio_limit) {
+    ggml_tensor * args[1] = { post_tcb };
+    const int64_t T       = (post_tcb->ne[0] - 1) * hg2_stft16_params::HG2_HOP;
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, T, 1, 1, 1, args, 1, hg_istft_cpu_op, GGML_N_TASKS_MAX,
+                          (void *) audio_limit);
+}
+
 // the input is x[0] or (x[0] + x[1]) + x[2]
 static ggml_tensor * hg_deconv1d_cpu(ggml_context * ctx, ggml_tensor * const x[3], const hg2_deconv_cpu & c, ggml_tensor * b) {
     ggml_tensor * args[4] = { x[0], b, x[1], x[2] };
@@ -6035,6 +6104,12 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     if (!post_tcb) {
         return false;
     }
+#if defined(__ARM_NEON)
+    if (!conv_post_cpu.w_packed.empty()) {
+        *out_wave_t_b = hg_istft_cpu(ctx, post_tcb, &audio_limit);
+        return true;
+    }
+#endif
     post_tcb = ggml_cont(ctx, post_tcb);
     const int64_t TT    = post_tcb->ne[0];
     const int64_t Cpost = post_tcb->ne[1];
@@ -6967,14 +7042,18 @@ bool hg2_stft16_params::hg_stft16_params_upload_consts(ggml_backend_t backend) {
         host_nyq_sign.empty() || host_istft_ola_kernel.empty()) {
         return false;
     }
-    // 把常量拷到 backend（GPU/CPU）
-    ggml_backend_tensor_set(window, host_window.data(), 0, host_window.size() * sizeof(float));
-    ggml_backend_tensor_set(window_sq, host_window_sq.data(), 0, host_window_sq.size() * sizeof(float));
-    ggml_backend_tensor_set(nyq_sign, host_nyq_sign.data(), 0, host_nyq_sign.size() * sizeof(float));
-    ggml_backend_tensor_set(dft_cos_t, host_dft_cos_t.data(), 0, host_dft_cos_t.size() * sizeof(float));
-    ggml_backend_tensor_set(dft_sin_t, host_dft_sin_t.data(), 0, host_dft_sin_t.size() * sizeof(float));
-    ggml_backend_tensor_set(istft_ola_kernel, host_istft_ola_kernel.data(), 0,
-                            host_istft_ola_kernel.size() * sizeof(float));
+    // 把常量拷到 backend（GPU/CPU）; the CPU iSTFT op leaves the iSTFT constants out of the graph (no buffer)
+    auto set = [](ggml_tensor * t, const std::vector<float> & v) {
+        if (t->buffer) {
+            ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
+        }
+    };
+    set(window, host_window);
+    set(window_sq, host_window_sq);
+    set(nyq_sign, host_nyq_sign);
+    set(dft_cos_t, host_dft_cos_t);
+    set(dft_sin_t, host_dft_sin_t);
+    set(istft_ola_kernel, host_istft_ola_kernel);
     return true;
 }
 }  // namespace hifigan2
