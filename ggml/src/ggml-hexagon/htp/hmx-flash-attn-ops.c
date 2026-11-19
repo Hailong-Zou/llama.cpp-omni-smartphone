@@ -1379,7 +1379,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
     struct htp_context * const ctx = octx->ctx;
 
-    if (!ctx->hmx_enabled) {
+    // no sinks here: the HVX flash attention applies them
+    if (!ctx->hmx_enabled || octx->src[4]) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
