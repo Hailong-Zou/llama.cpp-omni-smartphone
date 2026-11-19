@@ -5006,6 +5006,20 @@ namespace omni {
 namespace vocoder {
 namespace hifigan2 {
 #if defined(__ARM_NEON)
+// sin(x)^2: x - n*pi in [-pi/2, pi/2], Taylor series to degree 11 (error < 6e-8)
+static inline float32x4_t hg_sin2_f32x4(float32x4_t x) {
+    const float32x4_t n  = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(0.318309886f)));
+    float32x4_t       r  = vfmsq_f32(x, n, vdupq_n_f32(3.14159274f));
+    r                    = vfmsq_f32(r, n, vdupq_n_f32(-8.74227766e-8f));
+    const float32x4_t r2 = vmulq_f32(r, r);
+    float32x4_t       q  = vfmaq_f32(vdupq_n_f32(2.75573192e-6f), r2, vdupq_n_f32(-2.50521084e-8f));
+    q                    = vfmaq_f32(vdupq_n_f32(-1.98412698e-4f), r2, q);
+    q                    = vfmaq_f32(vdupq_n_f32(8.33333333e-3f), r2, q);
+    q                    = vfmaq_f32(vdupq_n_f32(-1.66666667e-1f), r2, q);
+    const float32x4_t s  = vfmaq_f32(r, vmulq_f32(r, r2), q);
+    return vmulq_f32(s, s);
+}
+
 // out[i][j] = sum over ci < Cin, k < K of w[(ci * K + k) * 8 + i] * x[ci * ldx + k * step + j]: 8 output channels x 4*NV
 // time steps in 8*NV accumulator registers
 template <int NV>
@@ -5159,6 +5173,192 @@ static void hg_conv1d_cpu_op(ggml_tensor * dst, int ith, int nth, void * userdat
     }
 }
 
+// Winograd F(4,3) form of the same conv (stride 1, any dilation dl, K <= 3 * nc taps, zero taps past K): the outputs
+// t = r + dl * u of phase r are a plain conv over u on z_r[v] = snake(x[r - padding + dl * v]); the taps are cut into nc
+// chunks of 3. For the outputs u = 4j..4j+3 and chunk c the 6 inputs z_r[4j + 3c + 0..5] are transformed (B^T d), each
+// of the 6 points is one GEMM over (chunk, input channel) with the transformed weights G g, and A^T maps the 6 points
+// back to the 4 outputs: 1.5 * nc multiplications per output and input channel instead of K.
+static void hg_conv1d_wino_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const hg2_conv_cpu & c     = *(const hg2_conv_cpu *) userdata;
+    const ggml_tensor *  x     = dst->src[0];
+    const float *        bias  = (const float *) dst->src[1]->data;
+    const float *        alpha = (const float *) dst->src[2]->data;
+    const ggml_tensor *  res   = dst->src[3];
+    const int            T     = (int) x->ne[0];
+    const int            Cin   = (int) x->ne[1];
+    const int            Cout  = (int) dst->ne[1];
+    const int            dl    = c.dilation;
+    const int            nc    = (c.kernel + 2) / 3;
+    const int            rows  = nc * Cin;
+    const int            n_cb  = (Cout + 7) / 8;
+    const int            n_j   = (T + 4 * dl - 1) / (4 * dl);  // tiles of 4 outputs per phase
+    const int            j0    = n_j * ith / nth;
+    const int            j1    = n_j * (ith + 1) / nth;
+    if (j0 >= j1) {
+        return;
+    }
+    // staging rows (ci, r): z[v] = snake(x[r - padding + dl * (4 * j0 + v)]), zero outside [0, T)
+    const int nj_all = (j1 - j0 + 3) & ~3;
+    const int Lz     = 4 * nj_all + 3 * nc + 16;
+    const int t_lo   = dl * 4 * j0 - c.padding;
+    const int Lt     = dl * Lz;
+    thread_local std::vector<float> stage, tmp_row, U, M;
+    stage.resize((size_t) Cin * dl * Lz);
+    tmp_row.resize((size_t) Lt);
+    const int tj0 = std::max(0, -t_lo);
+    const int tj1 = std::max(tj0, std::min(Lt, T - t_lo));
+    for (int ci = 0; ci < Cin; ++ci) {
+        const float *     xr  = (const float *) ((const char *) x->data + ci * x->nb[1]) + t_lo;
+        const float       a   = alpha[ci];
+        const float       inv = 1.0f / (a + 1e-9f);
+        const float32x4_t va = vdupq_n_f32(a), vinv = vdupq_n_f32(inv);
+        float *           s   = dl == 1 ? stage.data() + (size_t) ci * Lz : tmp_row.data();  // dl 1: the phase row
+        int               j   = 0;
+        for (; j < tj0; ++j) {
+            s[j] = 0.0f;
+        }
+        for (; j + 4 <= tj1; j += 4) {
+            const float32x4_t v = vld1q_f32(xr + j);
+            vst1q_f32(s + j, vfmaq_f32(v, hg_sin2_f32x4(vmulq_f32(v, va)), vinv));
+        }
+        for (; j < tj1; ++j) {
+            const float sv = std::sin(a * xr[j]);
+            s[j]           = xr[j] + sv * sv * inv;
+        }
+        for (; j < Lt; ++j) {
+            s[j] = 0.0f;
+        }
+        if (dl == 3) {
+            float * z = stage.data() + (size_t) ci * 3 * Lz;
+            int     v = 0;
+            for (; v + 4 <= Lz; v += 4) {
+                const float32x4x3_t q = vld3q_f32(s + 3 * v);
+                vst1q_f32(z + v, q.val[0]);
+                vst1q_f32(z + Lz + v, q.val[1]);
+                vst1q_f32(z + 2 * Lz + v, q.val[2]);
+            }
+            for (; v < Lz; ++v) {
+                z[v]          = s[3 * v];
+                z[Lz + v]     = s[3 * v + 1];
+                z[2 * Lz + v] = s[3 * v + 2];
+            }
+        } else if (dl > 1) {
+            for (int r = 0; r < dl; ++r) {
+                float * z = stage.data() + (size_t) (ci * dl + r) * Lz;
+                for (int v = 0; v < Lz; ++v) {
+                    z[v] = s[r + dl * v];
+                }
+            }
+        }
+    }
+    const int NBJ = dl % 3 == 0 ? 12 / dl : 12;  // tiles per phase in a block: dl * NBJ % 12 == 0
+    for (int jb = j0; jb < j1; jb += NBJ) {
+        const int nbj  = std::min(NBJ, j1 - jb);
+        const int nbjp = (nbj + 3) & ~3;
+        const int ncol = dl * nbjp;  // a multiple of 4: panels of 12 columns, the last one of 4, 8 or 12
+        U.resize((size_t) 6 * rows * ncol);
+        M.resize((size_t) 6 * n_cb * 8 * ncol);
+        // input transform, 4 tiles per vector
+        for (int cc = 0; cc < nc; ++cc) {
+            for (int ci = 0; ci < Cin; ++ci) {
+                const int row = cc * Cin + ci;
+                for (int r = 0; r < dl; ++r) {
+                    const float * z = stage.data() + (size_t) (ci * dl + r) * Lz + 4 * (jb - j0) + 3 * cc;
+                    for (int jj = 0; jj < nbjp; jj += 4) {
+                        const int    col = r * nbjp + jj;  // U panels: [point][col / 12][row][panel width]
+                        const int    pw  = std::min(12, ncol - col / 12 * 12);
+                        float *      u   = U.data() + (size_t) (col / 12) * rows * 12 + (size_t) row * pw + col % 12 - jj;
+                        const float32x4x4_t q0 = vld4q_f32(z + 4 * jj);
+                        const float32x4x4_t q1 = vld4q_f32(z + 4 * jj + 4);
+                        const float32x4_t   d0 = q0.val[0], d1 = q0.val[1], d2 = q0.val[2], d3 = q0.val[3];
+                        const float32x4_t   d4 = q1.val[0], d5 = q1.val[1];
+                        const size_t        ps = (size_t) rows * ncol;  // point stride
+                        const float32x4_t   s12 = vaddq_f32(d1, d2), m12 = vsubq_f32(d1, d2);
+                        const float32x4_t   s34 = vaddq_f32(d3, d4), m43 = vsubq_f32(d4, d3);
+                        const float32x4_t   m42 = vsubq_f32(d4, d2), m31 = vsubq_f32(d3, d1);
+                        vst1q_f32(u + jj, vaddq_f32(vfmaq_n_f32(vmulq_n_f32(d0, 4.0f), d2, -5.0f), d4));
+                        vst1q_f32(u + jj + ps, vfmaq_n_f32(s34, s12, -4.0f));
+                        vst1q_f32(u + jj + 2 * ps, vfmaq_n_f32(m43, m12, 4.0f));
+                        vst1q_f32(u + jj + 3 * ps, vfmaq_n_f32(m42, m31, 2.0f));
+                        vst1q_f32(u + jj + 4 * ps, vfmaq_n_f32(m42, m31, -2.0f));
+                        vst1q_f32(u + jj + 5 * ps, vaddq_f32(vfmaq_n_f32(vmulq_n_f32(d1, 4.0f), d3, -5.0f), d5));
+                    }
+                }
+            }
+        }
+        // one GEMM per point: M[p][co][col] = sum over rows of V[p][co][row] * U[p][row][col]
+        for (int pt = 0; pt < 6; ++pt) {
+            for (int cb = 0; cb < n_cb; ++cb) {
+                const float * wp = c.w_wino.data() + ((size_t) pt * n_cb + cb) * rows * 8;
+                for (int col = 0; col < ncol; col += 12) {
+                    const int     pw = std::min(12, ncol - col);
+                    const float * u  = U.data() + (size_t) pt * rows * ncol + (size_t) col * rows;
+                    float         tmp[8][12];
+                    if (pw == 12) {
+                        hg_tile_8xn<3>(u, 12, rows, 1, 0, wp, tmp);
+                    } else if (pw == 8) {
+                        hg_tile_8xn<2>(u, 8, rows, 1, 0, wp, tmp);
+                    } else {
+                        hg_tile_8xn<1>(u, 4, rows, 1, 0, wp, tmp);
+                    }
+                    for (int i = 0; i < 8; ++i) {
+                        float * m = M.data() + ((size_t) pt * n_cb * 8 + cb * 8 + i) * ncol + col;
+                        for (int v = 0; v < pw; v += 4) {
+                            vst1q_f32(m + v, vld1q_f32(tmp[i] + v));
+                        }
+                    }
+                }
+            }
+        }
+        // output transform: y[r + dl * (4j + i)] = (A^T m)_i + bias (+ res)
+        const size_t ms = (size_t) n_cb * 8 * ncol;  // point stride in M
+        for (int co = 0; co < Cout; ++co) {
+            float *           y  = (float *) ((char *) dst->data + co * dst->nb[1]);
+            const float *     rr = res ? (const float *) ((const char *) res->data + co * res->nb[1]) : nullptr;
+            const float32x4_t vb = vdupq_n_f32(bias[co]);
+            for (int r = 0; r < dl; ++r) {
+                const float * m = M.data() + (size_t) co * ncol + r * nbjp;
+                for (int jj = 0; jj < nbjp; jj += 4) {
+                    const float32x4_t m0 = vld1q_f32(m + jj), m1 = vld1q_f32(m + jj + ms), m2 = vld1q_f32(m + jj + 2 * ms);
+                    const float32x4_t m3 = vld1q_f32(m + jj + 3 * ms), m4 = vld1q_f32(m + jj + 4 * ms);
+                    const float32x4_t m5 = vld1q_f32(m + jj + 5 * ms);
+                    const float32x4_t s12 = vaddq_f32(m1, m2), d12 = vsubq_f32(m1, m2);
+                    const float32x4_t s34 = vaddq_f32(m3, m4), d34 = vsubq_f32(m3, m4);
+                    float32x4x4_t     o;
+                    o.val[0] = vaddq_f32(vaddq_f32(vaddq_f32(m0, s12), s34), vb);
+                    o.val[1] = vaddq_f32(vfmaq_n_f32(d12, d34, 2.0f), vb);
+                    o.val[2] = vaddq_f32(vfmaq_n_f32(s12, s34, 4.0f), vb);
+                    o.val[3] = vaddq_f32(vaddq_f32(vfmaq_n_f32(d12, d34, 8.0f), m5), vb);
+                    const int jt = jb + jj;  // first tile of the 4
+                    const int t0 = r + dl * 4 * jt;
+                    if (dl == 1 && jt + 4 <= j1 && t0 + 16 <= T) {
+                        if (rr) {
+                            const float32x4x4_t q = vld4q_f32(rr + t0);
+                            for (int i = 0; i < 4; ++i) {
+                                o.val[i] = vaddq_f32(o.val[i], q.val[i]);
+                            }
+                        }
+                        vst4q_f32(y + t0, o);
+                        continue;
+                    }
+                    float ov[4][4];
+                    for (int i = 0; i < 4; ++i) {
+                        vst1q_f32(ov[i], o.val[i]);
+                    }
+                    for (int q = 0; q < 4 && jt + q < j1; ++q) {
+                        for (int i = 0; i < 4; ++i) {
+                            const int tt = r + dl * (4 * (jt + q) + i);
+                            if (tt < T) {
+                                y[tt] = ov[i][q] + (rr ? rr[tt] : 0.0f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 static ggml_tensor * hg_conv1d_cpu(ggml_context *       ctx,
                                    ggml_tensor *        x_tcb,
                                    const hg2_conv_cpu & c,
@@ -5170,7 +5370,7 @@ static ggml_tensor * hg_conv1d_cpu(ggml_context *       ctx,
     ggml_tensor * args[6] = { x_tcb, bias, alpha, res, x1, x2 };
     const int64_t T       = (x_tcb->ne[0] + 2 * c.padding - c.dilation * (c.kernel - 1) - 1) / c.stride + 1;
     return ggml_custom_4d(ctx, GGML_TYPE_F32, T, bias->ne[0], 1, 1, args, 6,
-                          hg_conv1d_cpu_op, GGML_N_TASKS_MAX, (void *) &c);
+                          c.w_wino.empty() ? hg_conv1d_cpu_op : hg_conv1d_wino_op, GGML_N_TASKS_MAX, (void *) &c);
 }
 
 // weights [Cout, Cin, K] (ggml ne K, Cin, Cout) as panels [Cout / 8][Cin][stride][taps][8] with tap m of phase r the
@@ -5282,6 +5482,37 @@ static void hg_deconv1d_cpu_op(ggml_tensor * dst, int ith, int nth, void * userd
             }
         }
         off += (size_t) n_cb * Cin * J * CB;
+    }
+}
+
+// Winograd F(4,3) weights of a resblock conv (snake input, stride 1): point p of chunk cc is sum over k < 3 of
+// G[p][k] * w[co][ci][3 * cc + k] (zero past K), as [6][Cout / 8][nc * Cin][8] with the row cc * Cin + ci
+static void hg_pack_conv_wino(hg2_conv_cpu & c, const ggml_tensor * w, int dilation, int padding) {
+    static const double G[6][3] = { { 1.0 / 4, 0, 0 },           { -1.0 / 6, -1.0 / 6, -1.0 / 6 },
+                                    { -1.0 / 6, 1.0 / 6, -1.0 / 6 }, { 1.0 / 24, 1.0 / 12, 1.0 / 6 },
+                                    { 1.0 / 24, -1.0 / 12, 1.0 / 6 }, { 0, 0, 1 } };
+    const int64_t K    = w->ne[0];
+    const int64_t Cin  = w->ne[1];
+    const int64_t Cout = w->ne[2];
+    const int64_t nc   = (K + 2) / 3;
+    const int64_t n_cb = (Cout + 7) / 8;
+    const float * src  = (const float *) w->data;
+    c.kernel           = (int32_t) K;
+    c.dilation         = dilation;
+    c.padding          = padding;
+    c.w_wino.assign((size_t) 6 * n_cb * nc * Cin * 8, 0.0f);
+    for (int64_t co = 0; co < Cout; ++co) {
+        for (int64_t ci = 0; ci < Cin; ++ci) {
+            for (int64_t cc = 0; cc < nc; ++cc) {
+                for (int p = 0; p < 6; ++p) {
+                    double v = 0.0;
+                    for (int k = 0; k < 3 && 3 * cc + k < K; ++k) {
+                        v += G[p][k] * src[3 * cc + k + K * (ci + Cin * co)];
+                    }
+                    c.w_wino[(((size_t) p * n_cb + co / 8) * nc * Cin + cc * Cin + ci) * 8 + co % 8] = (float) v;
+                }
+            }
+        }
     }
 }
 
@@ -5891,6 +6122,12 @@ static ggml_tensor * hg_hift_cache_overwrite_prefix(ggml_context * ctx,
 
 void hg2_hift_generator::pack_weights_cpu() {
 #if defined(__ARM_NEON)
+    for (hg2_resblock & rb : resblocks) {
+        rb.hg_resblock_pack_weights_cpu();
+    }
+    source_rb0.hg_resblock_pack_weights_cpu();
+    source_rb1.hg_resblock_pack_weights_cpu();
+    source_rb2.hg_resblock_pack_weights_cpu();
     hg_pack_deconv_weights(up_cpu[0], up0_weight, HG2_UPSAMPLE_0, 4, 1.0f, lrelu_slope);
     hg_pack_deconv_weights(up_cpu[1], up1_weight, HG2_UPSAMPLE_1, 3, 1.0f / 3.0f, lrelu_slope);
     hg_pack_deconv_weights(up_cpu[2], up2_weight, HG2_UPSAMPLE_2, 2, 1.0f / 3.0f, lrelu_slope);
@@ -6635,6 +6872,15 @@ static ggml_tensor * hg_resblock_conv1d_f32(ggml_context *                      
     return y;
 }
 
+void hg2_resblock::hg_resblock_pack_weights_cpu() {
+#if defined(__ARM_NEON)
+    for (size_t i = 0; i < convs1.size(); ++i) {
+        hg_pack_conv_wino(convs1[i].cpu, convs1[i].weight_kic_oc, convs1[i].dilation, convs1[i].padding);
+        hg_pack_conv_wino(convs2[i].cpu, convs2[i].weight_kic_oc, convs2[i].dilation, convs2[i].padding);
+    }
+#endif
+}
+
 // 构建残差块计算
 ggml_tensor * hg2_resblock::hg_resblock_build_graph(ggml_context * ctx, ggml_tensor * x_tcb) const {
     if (!ctx || !x_tcb) {
@@ -6660,6 +6906,13 @@ ggml_tensor * hg2_resblock::hg_resblock_build_graph(ggml_context * ctx, ggml_ten
             LOG_ERROR( "hg2_resblock_build_graph: missing Snake alpha at idx=%zu\n", i);
             return nullptr;
         }
+#if defined(__ARM_NEON)
+        if (!convs1[i].cpu.w_wino.empty()) {
+            ggml_tensor * h = hg_conv1d_cpu(ctx, x, convs1[i].cpu, convs1[i].bias_oc, a1, nullptr);
+            x               = hg_conv1d_cpu(ctx, h, convs2[i].cpu, convs2[i].bias_oc, a2, x);
+            continue;
+        }
+#endif
         ggml_tensor * xt = hg2_snake::hg_snake_build_graph(ctx, x, a1);
         if (!xt) {
             return nullptr;

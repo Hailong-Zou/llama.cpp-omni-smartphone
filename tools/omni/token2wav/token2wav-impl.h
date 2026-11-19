@@ -1777,10 +1777,12 @@ class flowGGUFModelRunner {
 namespace omni {
 namespace vocoder {
 namespace hifigan2 {
-// CPU backend: a conv1d for the direct kernel on act(x) (empty w_packed: ggml graph)
+// CPU backend: a conv1d for the direct kernel on act(x), or for the Winograd kernel of a resblock conv on snake(x)
+// (both weights empty: ggml graph)
 enum hg2_conv_act { HG2_ACT_NONE, HG2_ACT_LEAKY };
 struct hg2_conv_cpu {
     std::vector<float> w_packed;  // [Cout / 8][Cin][stride][ceil(K / stride)][8]
+    std::vector<float> w_wino;    // Winograd F(4,3) (stride 1): [6][Cout / 8][ceil(K / 3) * Cin][8] (empty: w_packed)
     int32_t            kernel   = 0;
     int32_t            stride   = 1;
     int32_t            dilation = 1;
@@ -1897,12 +1899,14 @@ struct hg2_resblock {
         int32_t       kernel_size   = 0;
         int32_t       dilation      = 1;
         int32_t       padding       = 0;
+        hg2_conv_cpu  cpu;
     };
     std::vector<ggml_tensor *> activations1_alpha;
     std::vector<ggml_tensor *> activations2_alpha;
     std::vector<hg2_resblock_conv> convs1;
     std::vector<hg2_resblock_conv> convs2;
     ggml_tensor * hg_resblock_build_graph(ggml_context * ctx, ggml_tensor * x_tcb) const;
+    void          hg_resblock_pack_weights_cpu();
 };
 }  // namespace hifigan2
 }  // namespace vocoder
