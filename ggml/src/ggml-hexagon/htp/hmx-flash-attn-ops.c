@@ -89,25 +89,23 @@ static size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV,
 // 64 fp16 lanes, fully parallel across HVX threads (no scatter/gather engine).
 // Replaces the F32 round-trip (qf16→f32→exp→f32→f16, ~44 ops for 2×32 lanes).
 static inline HVX_Vector hvx_exp2_hf(HVX_Vector x_v) {
-    const HVX_Vector zero_v    = Q6_V_vzero();
-    const HVX_Vector half_hf_v = Q6_Vh_vsplat_R(0x3800);  // fp16 0.5
+    const HVX_Vector zero_v = Q6_V_vzero();
 
     // exp2(x) is 0 in fp16 below -24; the clamp keeps -inf (masked or padding scores) out of the int16 k
     x_v = Q6_Vhf_vmax_VhfVhf(x_v, Q6_Vh_vsplat_R(0xcf80));  // fp16 -30.0
 
-    // k = round_toward_neg_inf(x);  f = (float)k;  frac = x - f
-    HVX_Vector x_minus_half = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(x_v, half_hf_v));
-    HVX_Vector k_v          = Q6_Vh_equals_Vhf(x_minus_half);  // truncate to int16
-    HVX_Vector f_v          = Q6_Vhf_equals_Vh(k_v);           // back to fp16
+    // k = trunc(x), toward zero: ceil(x) for x <= 0;  f = (float)k;  frac = x - f in (-1, 0]
+    HVX_Vector k_v = Q6_Vh_equals_Vhf(x_v);
+    HVX_Vector f_v = Q6_Vhf_equals_Vh(k_v);
 
-    HVX_Vector x_qf16 = Q6_Vqf16_vsub_VhfVhf(x_v, f_v);        // fractional part in qf16
+    HVX_Vector x_qf16 = Q6_Vqf16_vsub_VhfVhf(x_v, f_v);  // fractional part in qf16
 
-    // Horner, degree 3 (relative least-squares fit of 2^x on [0, 1), max relative error 2.7e-4 with these
-    // fp16 coefficients, below half an fp16 ulp): y = ((C3*x + C2)*x + C1)*x + 1
-    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vqf16(Q6_Vh_vsplat_R(0x2ce3), x_qf16); // C3*x
-    y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x334e));        // + C2
+    // Horner, degree 3 (relative least-squares fit of 2^x on (-1, 0], max relative error 2.7e-4 in exact
+    // arithmetic with these fp16 coefficients): y = ((C3*x + C2)*x + C1)*x + 1
+    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vhf(x_qf16, Q6_Vh_vsplat_R(0x291a));   // C3*x (C3 in fp16)
+    y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x3368));        // + C2
     y            = Q6_Vqf16_vmpy_Vqf16Vqf16(y, x_qf16);
-    y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x398f));        // + C1
+    y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x3988));        // + C1
     y            = Q6_Vqf16_vmpy_Vqf16Vqf16(y, x_qf16);
     y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x3c00));        // + 1.0
 
