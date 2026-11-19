@@ -1777,6 +1777,18 @@ class flowGGUFModelRunner {
 namespace omni {
 namespace vocoder {
 namespace hifigan2 {
+// CPU backend: a conv1d for the direct kernel on act(x) (empty w_packed: ggml graph)
+enum hg2_conv_act { HG2_ACT_NONE, HG2_ACT_LEAKY };
+struct hg2_conv_cpu {
+    std::vector<float> w_packed;  // [Cout / 8][Cin][stride][ceil(K / stride)][8]
+    int32_t            kernel   = 0;
+    int32_t            stride   = 1;
+    int32_t            dilation = 1;
+    int32_t            padding  = 0;
+    int32_t            act      = HG2_ACT_NONE;
+    float              in_scale = 1.0f;  // HG2_ACT_LEAKY: leaky_relu(in_scale * x)
+    float              slope    = 0.0f;
+};
 struct hg2_f0_predictor {
     ggml_tensor * conv0_weight = nullptr;
     ggml_tensor * conv0_bias   = nullptr;
@@ -1966,6 +1978,15 @@ struct hg2_stft16 {
 namespace omni {
 namespace vocoder {
 namespace hifigan2 {
+// CPU backend: a transposed conv1d as `stride` phase convs on leaky_relu(in_scale * x) (empty w_packed: ggml graph)
+struct hg2_deconv_cpu {
+    std::vector<float> w_packed;  // phase r: [Cout / 8][Cin][J_r][8], tap j is kernel index r + j * stride
+    int32_t            kernel   = 0;
+    int32_t            stride   = 1;
+    int32_t            padding  = 0;
+    float              in_scale = 1.0f;
+    float              slope    = 0.0f;
+};
 struct hg2_hift_generator {
     static constexpr int32_t HG2_SAMPLING_RATE   = 24000;
     static constexpr int32_t HG2_N_MEL           = 80;
@@ -2001,6 +2022,11 @@ struct hg2_hift_generator {
     std::vector<hg2_resblock> resblocks;
     ggml_tensor * conv_post_weight = nullptr;
     ggml_tensor * conv_post_bias   = nullptr;
+    hg2_deconv_cpu up_cpu[3];
+    hg2_conv_cpu   conv_pre_cpu;
+    hg2_conv_cpu   conv_post_cpu;
+    hg2_conv_cpu   source_down_cpu[3];
+    void           pack_weights_cpu();
     bool build_graph_forward(ggml_context * ctx,
                              ggml_tensor *  speech_feat_c80_t_b,
                              ggml_tensor *  cache_source_t1_b,

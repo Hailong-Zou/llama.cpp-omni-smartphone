@@ -36,6 +36,9 @@ typedef void (*ggml_backend_cuda_set_disable_graph_t)(ggml_backend_t backend, bo
 #include <cstdlib>
 #include <utility>
 #include "ggml-alloc.h"
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <algorithm>
 #include <random>
 
@@ -4998,6 +5001,329 @@ ggml_tensor * ueUpsampleEncoderModelLoaderGGUF::get_tensor(const std::string & n
 }
 }  // namespace upsample_encoder_v2
 }  // namespace omni
+namespace omni {
+namespace vocoder {
+namespace hifigan2 {
+#if defined(__ARM_NEON)
+// out[i][j] = sum over ci < Cin, k < K of w[(ci * K + k) * 8 + i] * x[ci * ldx + k * step + j]: 8 output channels x 4*NV
+// time steps in 8*NV accumulator registers
+template <int NV>
+static inline __attribute__((always_inline)) void hg_tile_8xn(const float * x, int ldx, int Cin, int K, int step,
+                                                               const float * w, float out[8][12]) {
+    float32x4_t acc[8][NV];
+    for (int i = 0; i < 8; ++i) {
+        for (int v = 0; v < NV; ++v) {
+            acc[i][v] = vdupq_n_f32(0.0f);
+        }
+    }
+    for (int ci = 0; ci < Cin; ++ci) {
+        const float * xs = x + (size_t) ci * ldx;
+        for (int k = 0; k < K; ++k) {
+            float32x4_t b[NV];
+            for (int v = 0; v < NV; ++v) {
+                b[v] = vld1q_f32(xs + 4 * v);
+            }
+            const float32x4_t a0 = vld1q_f32(w), a1 = vld1q_f32(w + 4);
+            for (int v = 0; v < NV; ++v) {
+                acc[0][v] = vfmaq_laneq_f32(acc[0][v], b[v], a0, 0);
+                acc[1][v] = vfmaq_laneq_f32(acc[1][v], b[v], a0, 1);
+                acc[2][v] = vfmaq_laneq_f32(acc[2][v], b[v], a0, 2);
+                acc[3][v] = vfmaq_laneq_f32(acc[3][v], b[v], a0, 3);
+                acc[4][v] = vfmaq_laneq_f32(acc[4][v], b[v], a1, 0);
+                acc[5][v] = vfmaq_laneq_f32(acc[5][v], b[v], a1, 1);
+                acc[6][v] = vfmaq_laneq_f32(acc[6][v], b[v], a1, 2);
+                acc[7][v] = vfmaq_laneq_f32(acc[7][v], b[v], a1, 3);
+            }
+            xs += step;
+            w += 8;
+        }
+    }
+    for (int i = 0; i < 8; ++i) {  // constant indices only on acc: keeps it in registers in the loop above
+        for (int v = 0; v < NV; ++v) {
+            vst1q_f32(out[i] + 4 * v, acc[i][v]);
+        }
+    }
+}
+
+static inline __attribute__((always_inline)) void hg_tile_8x12(const float * x, int ldx, int Cin, int K, int step,
+                                                                const float * w, float out[8][12]) {
+    hg_tile_8xn<3>(x, ldx, Cin, K, step, w, out);
+}
+
+// Direct conv1d on the CPU: y = conv(act(x)) + bias. Each thread puts act(x) of its time range (zero-padded)
+// into a staging buffer, then computes 8 output channels x 12 time steps per register tile. With a stride s > 1 the
+// staging rows are the s phases x[u * s + r - padding] of each channel, and tap k = m * s + r reads row r at u = t + m.
+static void hg_conv1d_cpu_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const hg2_conv_cpu & c     = *(const hg2_conv_cpu *) userdata;
+    const ggml_tensor *  x     = dst->src[0];
+    const float *        bias  = (const float *) dst->src[1]->data;
+    const ggml_tensor *  x1    = dst->src[4];  // HG2_ACT_LEAKY: the input is (x + x1) + x2
+    const ggml_tensor *  x2    = dst->src[5];
+    const int            T     = (int) x->ne[0];
+    const int            Cin   = (int) x->ne[1];
+    const int            T_out = (int) dst->ne[0];
+    const int            Cout  = (int) dst->ne[1];
+    const int            K     = c.kernel;
+    const int            d     = c.dilation;
+    const int            s     = c.stride;
+    const int            taps  = (K + s - 1) / s;  // per staging row
+    const int            rows  = Cin * s;
+    const int            step  = s == 1 ? d : 1;
+    constexpr int        TB = 12, CB = 8;
+    const int            n_tb = (T_out + TB - 1) / TB;
+    const int            n_cb = (Cout + CB - 1) / CB;
+    // time blocks across the threads when there are enough of them, else channel blocks
+    int tb0 = 0, tb1 = n_tb, cb0 = 0, cb1 = n_cb;
+    if (n_tb >= 4 * nth) {
+        tb0 = n_tb * ith / nth;
+        tb1 = n_tb * (ith + 1) / nth;
+    } else {
+        cb0 = n_cb * ith / nth;
+        cb1 = n_cb * (ith + 1) / nth;
+    }
+    if (tb0 >= tb1 || cb0 >= cb1) {
+        return;
+    }
+    const int L = (tb1 - tb0) * TB + (taps - 1) * step;
+    thread_local std::vector<float> stage;
+    stage.resize((size_t) rows * L);
+    if (s > 1) {
+        for (int ci = 0; ci < Cin; ++ci) {
+            const float * xr = (const float *) ((const char *) x->data + ci * x->nb[1]);
+            for (int r = 0; r < s; ++r) {
+                float * st = stage.data() + (size_t) (ci * s + r) * L;
+                for (int j = 0; j < L; ++j) {
+                    const int ti = (tb0 * TB + j) * s + r - c.padding;
+                    st[j]        = ti >= 0 && ti < T ? xr[ti] : 0.0f;
+                }
+            }
+        }
+    }
+    const int t_lo = tb0 * TB - c.padding;
+    const int j0   = std::max(0, -t_lo);
+    const int j1   = std::max(j0, std::min(L, T - t_lo));
+    for (int ci = 0; ci < Cin && s == 1; ++ci) {
+        const float * xr = (const float *) ((const char *) x->data + ci * x->nb[1]) + t_lo;
+        float *       st = stage.data() + (size_t) ci * L;
+        int           j  = 0;
+        for (; j < j0; ++j) {
+            st[j] = 0.0f;
+        }
+        if (c.act == HG2_ACT_LEAKY) {
+            const float * x1r = x1 ? (const float *) ((const char *) x1->data + ci * x1->nb[1]) + t_lo : nullptr;
+            const float * x2r = x2 ? (const float *) ((const char *) x2->data + ci * x2->nb[1]) + t_lo : nullptr;
+            const float32x4_t vs = vdupq_n_f32(c.in_scale), vl = vdupq_n_f32(c.slope);
+            for (; j + 4 <= j1; j += 4) {
+                float32x4_t v = vld1q_f32(xr + j);
+                if (x1r) {
+                    v = vaddq_f32(vaddq_f32(v, vld1q_f32(x1r + j)), vld1q_f32(x2r + j));
+                }
+                v = vmulq_f32(v, vs);
+                vst1q_f32(st + j, vmaxq_f32(v, vmulq_f32(v, vl)));
+            }
+            for (; j < j1; ++j) {
+                const float v = (x1r ? (xr[j] + x1r[j]) + x2r[j] : xr[j]) * c.in_scale;
+                st[j]         = v > 0.0f ? v : v * c.slope;
+            }
+        } else {
+            std::memcpy(st + j, xr + j, (size_t) (j1 - j) * sizeof(float));
+            j = j1;
+        }
+        for (; j < L; ++j) {
+            st[j] = 0.0f;
+        }
+    }
+    for (int cb = cb0; cb < cb1; ++cb) {
+        const float * wp = c.w_packed.data() + (size_t) cb * rows * taps * CB;
+        for (int tb = tb0; tb < tb1; ++tb) {
+            float tmp[CB][TB];
+            hg_tile_8x12(stage.data() + (size_t) (tb - tb0) * TB, L, rows, taps, step, wp, tmp);
+            const int t0 = tb * TB;
+            const int nt = std::min(TB, T_out - t0);
+            for (int i = 0; i < CB && cb * CB + i < Cout; ++i) {
+                const int co = cb * CB + i;
+                float *   y  = (float *) ((char *) dst->data + co * dst->nb[1]) + t0;
+                if (nt == TB) {
+                    const float32x4_t vb = vdupq_n_f32(bias[co]);
+                    for (int v = 0; v < TB; v += 4) {
+                        vst1q_f32(y + v, vaddq_f32(vld1q_f32(tmp[i] + v), vb));
+                    }
+                    continue;
+                }
+                for (int j = 0; j < nt; ++j) {
+                    y[j] = tmp[i][j] + bias[co];
+                }
+            }
+        }
+    }
+}
+
+static ggml_tensor * hg_conv1d_cpu(ggml_context *       ctx,
+                                   ggml_tensor *        x_tcb,
+                                   const hg2_conv_cpu & c,
+                                   ggml_tensor *        bias,
+                                   ggml_tensor *        alpha,
+                                   ggml_tensor *        res,
+                                   ggml_tensor *        x1 = nullptr,
+                                   ggml_tensor *        x2 = nullptr) {
+    ggml_tensor * args[6] = { x_tcb, bias, alpha, res, x1, x2 };
+    const int64_t T       = (x_tcb->ne[0] + 2 * c.padding - c.dilation * (c.kernel - 1) - 1) / c.stride + 1;
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, T, bias->ne[0], 1, 1, args, 6,
+                          hg_conv1d_cpu_op, GGML_N_TASKS_MAX, (void *) &c);
+}
+
+// weights [Cout, Cin, K] (ggml ne K, Cin, Cout) as panels [Cout / 8][Cin][stride][taps][8] with tap m of phase r the
+// kernel index m * stride + r (zero past K and past Cout)
+static void hg_pack_conv(hg2_conv_cpu & c, const ggml_tensor * w, int stride, int dilation, int padding, int act,
+                         float in_scale, float slope) {
+    const int64_t K    = w->ne[0];
+    const int64_t Cin  = w->ne[1];
+    const int64_t Cout = w->ne[2];
+    const int64_t taps = (K + stride - 1) / stride;
+    const float * src  = (const float *) w->data;
+    c.kernel           = (int32_t) K;
+    c.stride           = stride;
+    c.dilation         = dilation;
+    c.padding          = padding;
+    c.act              = act;
+    c.in_scale         = in_scale;
+    c.slope            = slope;
+    c.w_packed.assign((size_t) ((Cout + 7) / 8) * Cin * stride * taps * 8, 0.0f);
+    for (int64_t co = 0; co < Cout; ++co) {
+        for (int64_t ci = 0; ci < Cin; ++ci) {
+            for (int64_t k = 0; k < K; ++k) {
+                const int64_t row = ci * stride + k % stride;
+                c.w_packed[(size_t) (((co / 8) * Cin * stride + row) * taps + k / stride) * 8 + co % 8] =
+                    src[k + K * (ci + Cin * co)];
+            }
+        }
+    }
+}
+
+// Transposed conv1d on the CPU: output o = q * stride + r - padding of phase r is a conv over q with the taps
+// r + j * stride on x[q - j]. Each thread stages leaky_relu(in_scale * x) of its q range (zero-padded).
+static void hg_deconv1d_cpu_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const hg2_deconv_cpu & c    = *(const hg2_deconv_cpu *) userdata;
+    const ggml_tensor *    x    = dst->src[0];
+    const float *          bias = (const float *) dst->src[1]->data;
+    const int              T_in = (int) x->ne[0];
+    const int              Cin  = (int) x->ne[1];
+    const int              T    = (int) dst->ne[0];
+    const int              Cout = (int) dst->ne[1];
+    const int              s    = c.stride;
+    const int              Jmax = (c.kernel + s - 1) / s;
+    constexpr int          TB = 12, CB = 8;
+    const int              n_qb = ((T - 1 + c.padding) / s + 1 + TB - 1) / TB;
+    const int              n_cb = (Cout + CB - 1) / CB;
+    int qb0 = 0, qb1 = n_qb, cb0 = 0, cb1 = n_cb;
+    if (n_qb >= 4 * nth) {
+        qb0 = n_qb * ith / nth;
+        qb1 = n_qb * (ith + 1) / nth;
+    } else {
+        cb0 = n_cb * ith / nth;
+        cb1 = n_cb * (ith + 1) / nth;
+    }
+    if (qb0 >= qb1 || cb0 >= cb1) {
+        return;
+    }
+    const int t_lo = qb0 * TB - (Jmax - 1);
+    const int L    = (qb1 - qb0) * TB + Jmax - 1;
+    thread_local std::vector<float> stage;
+    stage.resize((size_t) Cin * L);
+    const int         j0 = std::max(0, -t_lo);
+    const int         j1 = std::max(j0, std::min(L, T_in - t_lo));
+    const float32x4_t vs = vdupq_n_f32(c.in_scale), vl = vdupq_n_f32(c.slope);
+    const ggml_tensor * x1 = dst->src[2];
+    const ggml_tensor * x2 = dst->src[3];
+    for (int ci = 0; ci < Cin; ++ci) {
+        const float * xr  = (const float *) ((const char *) x->data + ci * x->nb[1]) + t_lo;
+        const float * x1r = x1 ? (const float *) ((const char *) x1->data + ci * x1->nb[1]) + t_lo : nullptr;
+        const float * x2r = x2 ? (const float *) ((const char *) x2->data + ci * x2->nb[1]) + t_lo : nullptr;
+        float *       st  = stage.data() + (size_t) ci * L;
+        int           j   = 0;
+        for (; j < j0; ++j) {
+            st[j] = 0.0f;
+        }
+        for (; j + 4 <= j1; j += 4) {
+            float32x4_t v = vld1q_f32(xr + j);
+            if (x1r) {
+                v = vaddq_f32(vaddq_f32(v, vld1q_f32(x1r + j)), vld1q_f32(x2r + j));
+            }
+            v = vmulq_f32(v, vs);
+            vst1q_f32(st + j, vmaxq_f32(v, vmulq_f32(v, vl)));
+        }
+        for (; j < j1; ++j) {
+            const float v = (x1r ? (xr[j] + x1r[j]) + x2r[j] : xr[j]) * c.in_scale;
+            st[j]         = v > 0.0f ? v : v * c.slope;
+        }
+        for (; j < L; ++j) {
+            st[j] = 0.0f;
+        }
+    }
+    size_t off = 0;
+    for (int r = 0; r < s; ++r) {
+        const int J = (c.kernel - r + s - 1) / s;
+        for (int cb = cb0; cb < cb1; ++cb) {
+            const float * wp = c.w_packed.data() + off + (size_t) cb * Cin * J * CB;
+            for (int qb = qb0; qb < qb1; ++qb) {
+                float tmp[CB][TB];
+                hg_tile_8x12(stage.data() + (size_t) (qb - qb0) * TB + Jmax - 1, L, Cin, J, -1, wp, tmp);
+                for (int i = 0; i < CB && cb * CB + i < Cout; ++i) {
+                    const int co = cb * CB + i;
+                    float *   y  = (float *) ((char *) dst->data + co * dst->nb[1]);
+                    for (int jj = 0; jj < TB; ++jj) {
+                        const int o = (qb * TB + jj) * s + r - c.padding;
+                        if (o >= 0 && o < T) {
+                            y[o] = tmp[i][jj] + bias[co];
+                        }
+                    }
+                }
+            }
+        }
+        off += (size_t) n_cb * Cin * J * CB;
+    }
+}
+
+// weights [Cin, Cout, K] (ggml ne K, Cout, Cin) per phase r as [Cout / 8][Cin][J_r][8]
+static void hg_pack_deconv_weights(hg2_deconv_cpu & c, const ggml_tensor * w, int stride, int padding, float in_scale,
+                                   float slope) {
+    const int64_t K    = w->ne[0];
+    const int64_t Cout = w->ne[1];
+    const int64_t Cin  = w->ne[2];
+    const int64_t n_cb = (Cout + 7) / 8;
+    const float * src  = (const float *) w->data;
+    c.kernel           = (int32_t) K;
+    c.stride           = stride;
+    c.padding          = padding;
+    c.in_scale         = in_scale;
+    c.slope            = slope;
+    c.w_packed.assign((size_t) n_cb * Cin * K * 8, 0.0f);
+    size_t off = 0;
+    for (int64_t r = 0; r < stride; ++r) {
+        const int64_t J = (K - r + stride - 1) / stride;
+        for (int64_t co = 0; co < Cout; ++co) {
+            for (int64_t ci = 0; ci < Cin; ++ci) {
+                for (int64_t j = 0; j < J; ++j) {
+                    c.w_packed[off + (size_t) (((co / 8) * Cin + ci) * J + j) * 8 + co % 8] =
+                        src[r + j * stride + K * (co + Cout * ci)];
+                }
+            }
+        }
+        off += (size_t) n_cb * Cin * J * 8;
+    }
+}
+
+// the input is x[0] or (x[0] + x[1]) + x[2]
+static ggml_tensor * hg_deconv1d_cpu(ggml_context * ctx, ggml_tensor * const x[3], const hg2_deconv_cpu & c, ggml_tensor * b) {
+    ggml_tensor * args[4] = { x[0], b, x[1], x[2] };
+    const int64_t T       = (x[0]->ne[0] - 1) * c.stride + c.kernel - 2 * c.padding;
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, T, b->ne[0], 1, 1, args, 4, hg_deconv1d_cpu_op, GGML_N_TASKS_MAX,
+                          (void *) &c);
+}
+#endif
+}  // namespace hifigan2
+}  // namespace vocoder
+}  // namespace omni
 // 主要负责这一块的前向构图
 // hifigan2 f0_predictor 模块
 namespace omni {
@@ -5408,6 +5734,20 @@ static ggml_tensor * hg_hift_cache_overwrite_prefix(ggml_context * ctx,
     out               = ggml_cont(ctx, out);
     return out;
 }
+
+void hg2_hift_generator::pack_weights_cpu() {
+#if defined(__ARM_NEON)
+    hg_pack_deconv_weights(up_cpu[0], up0_weight, HG2_UPSAMPLE_0, 4, 1.0f, lrelu_slope);
+    hg_pack_deconv_weights(up_cpu[1], up1_weight, HG2_UPSAMPLE_1, 3, 1.0f / 3.0f, lrelu_slope);
+    hg_pack_deconv_weights(up_cpu[2], up2_weight, HG2_UPSAMPLE_2, 2, 1.0f / 3.0f, lrelu_slope);
+    hg_pack_conv(conv_pre_cpu, conv_pre_weight, 1, 1, 3, HG2_ACT_NONE, 1.0f, 0.0f);
+    hg_pack_conv(conv_post_cpu, conv_post_weight, 1, 1, 3, HG2_ACT_LEAKY, 1.0f / 3.0f, 0.01f);
+    hg_pack_conv(source_down_cpu[0], source_down0_weight, HG2_UPSAMPLE_1 * HG2_UPSAMPLE_2, 1, 7, HG2_ACT_NONE, 1.0f, 0.0f);
+    hg_pack_conv(source_down_cpu[1], source_down1_weight, HG2_UPSAMPLE_2, 1, 1, HG2_ACT_NONE, 1.0f, 0.0f);
+    hg_pack_conv(source_down_cpu[2], source_down2_weight, 1, 1, 0, HG2_ACT_NONE, 1.0f, 0.0f);
+#endif
+}
+
 bool hg2_hift_generator::build_graph_forward(ggml_context * ctx,
                                             ggml_tensor *  speech_feat_c80_t_b,
                                             ggml_tensor *  cache_source_t1_b,
@@ -5518,21 +5858,43 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     s_stft_tcb                  = ggml_cont(ctx, s_stft_tcb);
     ggml_tensor * x_tcb = ggml_permute(ctx, speech_feat_c80_t_b, 1, 0, 2, 3);
     x_tcb               = ggml_cont(ctx, x_tcb);
-    x_tcb               = hg_hift_conv1d_f32(ctx, x_tcb, conv_pre_weight, conv_pre_bias, 1, 3, 1);
+#if defined(__ARM_NEON)
+    if (!conv_pre_cpu.w_packed.empty()) {
+        x_tcb = hg_conv1d_cpu(ctx, x_tcb, conv_pre_cpu, conv_pre_bias, nullptr, nullptr);
+    } else
+#endif
+    {
+        x_tcb = hg_hift_conv1d_f32(ctx, x_tcb, conv_pre_weight, conv_pre_bias, 1, 3, 1);
+    }
     if (!x_tcb) {
         LOG_ERROR( "hg2_hift.build_graph_decode: conv_pre failed\n");
         return false;
     }
     x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
-    x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up0_weight, up0_bias, 8, 4);
+#if defined(__ARM_NEON)
+    if (!up_cpu[0].w_packed.empty()) {
+        ggml_tensor * x_one[3] = { x_tcb, nullptr, nullptr };
+        x_tcb                  = hg_deconv1d_cpu(ctx, x_one, up_cpu[0], up0_bias);
+    } else
+#endif
+    {
+        x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
+        x_tcb = ggml_cont(ctx, x_tcb);
+        x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up0_weight, up0_bias, 8, 4);
+    }
     if (!x_tcb) {
         return false;
     }
     x_tcb = ggml_cont(ctx, x_tcb);
-    ggml_tensor * si0 =
-        hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down0_weight, source_down0_bias, 15, 7, 1);
+    ggml_tensor * si0 = nullptr;
+#if defined(__ARM_NEON)
+    if (!source_down_cpu[0].w_packed.empty()) {
+        si0 = hg_conv1d_cpu(ctx, s_stft_tcb, source_down_cpu[0], source_down0_bias, nullptr, nullptr);
+    } else
+#endif
+    {
+        si0 = hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down0_weight, source_down0_bias, 15, 7, 1);
+    }
     if (!si0) {
         return false;
     }
@@ -5544,26 +5906,43 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     si0   = ggml_cont(ctx, si0);
     x_tcb = ggml_add(ctx, x_tcb, si0);
     x_tcb = ggml_cont(ctx, x_tcb);
-    ggml_tensor * xs0 = nullptr;
+    ggml_tensor * xs0    = nullptr;
+    ggml_tensor * ys0[3] = {};  // the CPU path sums them in the next op (xs0 then stays out of the graph)
     for (int j = 0; j < 3; ++j) {
         ggml_tensor * y = resblocks[(size_t) (0 * 3 + j)].hg_resblock_build_graph(ctx, x_tcb);
         if (!y) {
             return false;
         }
+        ys0[j] = y;
         y   = ggml_cont(ctx, y);
         xs0 = (xs0 == nullptr) ? y : ggml_add(ctx, xs0, y);
         xs0 = ggml_cont(ctx, xs0);
     }
-    x_tcb = ggml_scale(ctx, xs0, 1.0f / 3.0f);
-    x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
-    x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up1_weight, up1_bias, 5, 3);
+#if defined(__ARM_NEON)
+    if (!up_cpu[1].w_packed.empty()) {
+        x_tcb = hg_deconv1d_cpu(ctx, ys0, up_cpu[1], up1_bias);
+    } else
+#endif
+    {
+        x_tcb = ggml_scale(ctx, xs0, 1.0f / 3.0f);
+        x_tcb = ggml_cont(ctx, x_tcb);
+        x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
+        x_tcb = ggml_cont(ctx, x_tcb);
+        x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up1_weight, up1_bias, 5, 3);
+    }
     if (!x_tcb) {
         return false;
     }
     x_tcb = ggml_cont(ctx, x_tcb);
-    ggml_tensor * si1 = hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down1_weight, source_down1_bias, 3, 1, 1);
+    ggml_tensor * si1 = nullptr;
+#if defined(__ARM_NEON)
+    if (!source_down_cpu[1].w_packed.empty()) {
+        si1 = hg_conv1d_cpu(ctx, s_stft_tcb, source_down_cpu[1], source_down1_bias, nullptr, nullptr);
+    } else
+#endif
+    {
+        si1 = hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down1_weight, source_down1_bias, 3, 1, 1);
+    }
     if (!si1) {
         return false;
     }
@@ -5575,21 +5954,30 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     si1   = ggml_cont(ctx, si1);
     x_tcb = ggml_add(ctx, x_tcb, si1);
     x_tcb = ggml_cont(ctx, x_tcb);
-    ggml_tensor * xs1 = nullptr;
+    ggml_tensor * xs1    = nullptr;
+    ggml_tensor * ys1[3] = {};  // the CPU path sums them in the next op (xs1 then stays out of the graph)
     for (int j = 0; j < 3; ++j) {
         ggml_tensor * y = resblocks[(size_t) (1 * 3 + j)].hg_resblock_build_graph(ctx, x_tcb);
         if (!y) {
             return false;
         }
+        ys1[j] = y;
         y   = ggml_cont(ctx, y);
         xs1 = (xs1 == nullptr) ? y : ggml_add(ctx, xs1, y);
         xs1 = ggml_cont(ctx, xs1);
     }
-    x_tcb = ggml_scale(ctx, xs1, 1.0f / 3.0f);
-    x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
-    x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up2_weight, up2_bias, 3, 2);
+#if defined(__ARM_NEON)
+    if (!up_cpu[2].w_packed.empty()) {
+        x_tcb = hg_deconv1d_cpu(ctx, ys1, up_cpu[2], up2_bias);
+    } else
+#endif
+    {
+        x_tcb = ggml_scale(ctx, xs1, 1.0f / 3.0f);
+        x_tcb = ggml_cont(ctx, x_tcb);
+        x_tcb = ggml_leaky_relu(ctx, x_tcb, lrelu_slope, false);
+        x_tcb = ggml_cont(ctx, x_tcb);
+        x_tcb = hg_hift_deconv1d_pad_f32_b1(ctx, x_tcb, up2_weight, up2_bias, 3, 2);
+    }
     if (!x_tcb) {
         return false;
     }
@@ -5599,7 +5987,15 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
         return false;
     }
     x_tcb = ggml_cont(ctx, x_tcb);
-    ggml_tensor * si2 = hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down2_weight, source_down2_bias, 1, 0, 1);
+    ggml_tensor * si2 = nullptr;
+#if defined(__ARM_NEON)
+    if (!source_down_cpu[2].w_packed.empty()) {
+        si2 = hg_conv1d_cpu(ctx, s_stft_tcb, source_down_cpu[2], source_down2_bias, nullptr, nullptr);
+    } else
+#endif
+    {
+        si2 = hg_hift_conv1d_f32(ctx, s_stft_tcb, source_down2_weight, source_down2_bias, 1, 0, 1);
+    }
     if (!si2) {
         return false;
     }
@@ -5611,21 +6007,31 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     si2   = ggml_cont(ctx, si2);
     x_tcb = ggml_add(ctx, x_tcb, si2);
     x_tcb = ggml_cont(ctx, x_tcb);
-    ggml_tensor * xs2 = nullptr;
+    ggml_tensor * xs2    = nullptr;
+    ggml_tensor * ys2[3] = {};  // the CPU path sums them in the next op (xs2 then stays out of the graph)
     for (int j = 0; j < 3; ++j) {
         ggml_tensor * y = resblocks[(size_t) (2 * 3 + j)].hg_resblock_build_graph(ctx, x_tcb);
         if (!y) {
             return false;
         }
+        ys2[j] = y;
         y   = ggml_cont(ctx, y);
         xs2 = (xs2 == nullptr) ? y : ggml_add(ctx, xs2, y);
         xs2 = ggml_cont(ctx, xs2);
     }
-    x_tcb = ggml_scale(ctx, xs2, 1.0f / 3.0f);
-    x_tcb = ggml_cont(ctx, x_tcb);
-    x_tcb                  = ggml_leaky_relu(ctx, x_tcb, 0.01f, false);
-    x_tcb                  = ggml_cont(ctx, x_tcb);
-    ggml_tensor * post_tcb = hg_hift_conv1d_f32(ctx, x_tcb, conv_post_weight, conv_post_bias, 1, 3, 1);
+    ggml_tensor * post_tcb = nullptr;
+#if defined(__ARM_NEON)
+    if (!conv_post_cpu.w_packed.empty()) {
+        post_tcb = hg_conv1d_cpu(ctx, ys2[0], conv_post_cpu, conv_post_bias, nullptr, nullptr, ys2[1], ys2[2]);
+    } else
+#endif
+    {
+        x_tcb    = ggml_scale(ctx, xs2, 1.0f / 3.0f);
+        x_tcb    = ggml_cont(ctx, x_tcb);
+        x_tcb    = ggml_leaky_relu(ctx, x_tcb, 0.01f, false);
+        x_tcb    = ggml_cont(ctx, x_tcb);
+        post_tcb = hg_hift_conv1d_f32(ctx, x_tcb, conv_post_weight, conv_post_bias, 1, 3, 1);
+    }
     if (!post_tcb) {
         return false;
     }
@@ -6067,6 +6473,7 @@ static ggml_tensor * hg_resblock_conv1d_f32(ggml_context *                      
     ggml_tensor * y     = ggml_add(ctx, y_tcb, b_tcb);
     return y;
 }
+
 // 构建残差块计算
 ggml_tensor * hg2_resblock::hg_resblock_build_graph(ggml_context * ctx, ggml_tensor * x_tcb) const {
     if (!ctx || !x_tcb) {
@@ -6732,6 +7139,10 @@ bool voc_hg2_model::voc_hg2_model_init_from_gguf(const std::string & gguf_path_i
         LOG_ERROR( "voc_hg2_model_init_from_gguf: failed to bind weights\n");
         voc_hg2_model_free();
         return false;
+    }
+
+    if (!hg_backend_is_device(backend)) {
+        hg2->gen.pack_weights_cpu();
     }
 
     weights_owner = loader;
