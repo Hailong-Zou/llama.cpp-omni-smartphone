@@ -1802,6 +1802,7 @@ struct hg2_f0_predictor {
     ggml_tensor * conv4_bias   = nullptr;
     ggml_tensor * linear_weight = nullptr;
     ggml_tensor * linear_bias   = nullptr;
+    bool          cpu_dot       = false;  // CPU backend: blocked matmul with the sums of ggml_vec_dot_f32 (bit-exact)
     ggml_tensor * hg_f0_predictor_build_graph(ggml_context * ctx, ggml_tensor * x_c80_t_b) const;
 };
 }  // namespace hifigan2

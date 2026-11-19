@@ -5314,6 +5314,84 @@ static void hg_pack_deconv_weights(hg2_deconv_cpu & c, const ggml_tensor * w, in
     }
 }
 
+// y[c][r] = dot(a row r, b row c) + bias[c] with the sums of ggml_vec_dot_f32 (NEON: 4 accumulators over steps of 16,
+// (s0 + s2) + (s1 + s3), horizontal add, scalar tail) for R rows x C columns at once: bit-exact with the ggml matmul
+// of these shapes (m % 4 != 0 keeps them off llamafile), with fewer loads per FMA. The f0 predictor needs it: its
+// output is integrated into the phase of the sine source.
+template <int R, int C>
+static inline void hg_dot_block(const float * a, size_t lda, const float * b, size_t ldb, int k, float out[R][C]) {
+    float32x4_t s[R][C][4];
+    for (int r = 0; r < R; ++r) {
+        for (int c = 0; c < C; ++c) {
+            s[r][c][0] = s[r][c][1] = s[r][c][2] = s[r][c][3] = vdupq_n_f32(0.0f);
+        }
+    }
+    const int np = k & ~15;
+    for (int i = 0; i < np; i += 16) {
+        for (int j = 0; j < 4; ++j) {
+            float32x4_t av[R], bv[C];
+            for (int r = 0; r < R; ++r) {
+                av[r] = vld1q_f32(a + r * lda + i + 4 * j);
+            }
+            for (int c = 0; c < C; ++c) {
+                bv[c] = vld1q_f32(b + c * ldb + i + 4 * j);
+            }
+            for (int r = 0; r < R; ++r) {
+                for (int c = 0; c < C; ++c) {
+                    s[r][c][j] = vfmaq_f32(s[r][c][j], av[r], bv[c]);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        for (int c = 0; c < C; ++c) {
+            float sum = vaddvq_f32(vaddq_f32(vaddq_f32(s[r][c][0], s[r][c][2]), vaddq_f32(s[r][c][1], s[r][c][3])));
+            for (int i = np; i < k; ++i) {
+                sum += a[r * lda + i] * b[c * ldb + i];
+            }
+            out[r][c] = sum;
+        }
+    }
+}
+
+static void hg_dot_bias_cpu_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    (void) userdata;
+    const ggml_tensor * a    = dst->src[0];  // [k, rows]
+    const ggml_tensor * b    = dst->src[1];  // [k, cols]
+    const float *       bias = (const float *) dst->src[2]->data;
+    const int           k    = (int) a->ne[0];
+    const int           rows = (int) a->ne[1];
+    const int           cols = (int) b->ne[1];
+    const size_t        lda  = a->nb[1] / sizeof(float);
+    const size_t        ldb  = b->nb[1] / sizeof(float);
+    const int           n_cb = (cols + 2) / 3;
+    for (int cb = n_cb * ith / nth; cb < n_cb * (ith + 1) / nth; ++cb) {
+        const int c0 = cb * 3;
+        const int nc = std::min(3, cols - c0);
+        for (int r0 = 0; r0 < rows; r0 += 2) {
+            const float * ap = (const float *) a->data + (size_t) r0 * lda;
+            const float * bp = (const float *) b->data + (size_t) c0 * ldb;
+            float         o[2][3];
+            if (r0 + 1 < rows && nc == 3) {
+                hg_dot_block<2, 3>(ap, lda, bp, ldb, k, o);
+            } else {
+                for (int r = 0; r < std::min(2, rows - r0); ++r) {
+                    for (int c = 0; c < nc; ++c) {
+                        float o1[1][1];
+                        hg_dot_block<1, 1>(ap + r * lda, lda, bp + c * ldb, ldb, k, o1);
+                        o[r][c] = o1[0][0];
+                    }
+                }
+            }
+            for (int r = 0; r < std::min(2, rows - r0); ++r) {
+                for (int c = 0; c < nc; ++c) {
+                    ((float *) ((char *) dst->data + (c0 + c) * dst->nb[1]))[r0 + r] = o[r][c] + bias[c0 + c];
+                }
+            }
+        }
+    }
+}
+
 // iSTFT of the conv_post output [TT, 18] on the CPU: magnitude min(exp(m), 100), phase sin(p), inverse real DFT
 // (n_fft 16) of each frame times the Hann window, overlap-add with hop 4, divided by the overlap-added squared window,
 // the pad trimmed, clamped to the audio limit. Each thread computes the frames under its output range.
@@ -5401,7 +5479,8 @@ namespace hifigan2 {
 static ggml_tensor * hg_f0_predictor_conv1d_k3_p1_f32(ggml_context * ctx,
                                                        ggml_tensor *  x_tcb,
                                                        ggml_tensor *  w_kic_oc,
-                                                       ggml_tensor *  b_oc) {
+                                                       ggml_tensor *  b_oc,
+                                                       bool           cpu_dot) {
     if (!ctx || !x_tcb || !w_kic_oc || !b_oc) {
         return nullptr;
     }
@@ -5434,6 +5513,12 @@ static ggml_tensor * hg_f0_predictor_conv1d_k3_p1_f32(ggml_context * ctx,
     im2col_2d               = ggml_cont(ctx, im2col_2d);
     ggml_tensor * w_2d = ggml_reshape_2d(ctx, w_kic_oc, K * Cin, Cout);
     w_2d               = ggml_cont(ctx, w_2d);
+#if defined(__ARM_NEON)
+    if (cpu_dot) {
+        ggml_tensor * args[3] = { im2col_2d, w_2d, b_oc };
+        return ggml_custom_4d(ctx, GGML_TYPE_F32, T, Cout, B, 1, args, 3, hg_dot_bias_cpu_op, GGML_N_TASKS_MAX, nullptr);
+    }
+#endif
     ggml_tensor * mm = ggml_mul_mat(ctx, im2col_2d, w_2d);
     ggml_tensor * y_tcb = ggml_reshape_3d(ctx, mm, T, Cout, B);
     y_tcb               = ggml_cont(ctx, y_tcb);
@@ -5466,27 +5551,27 @@ ggml_tensor * hg2_f0_predictor::hg_f0_predictor_build_graph(ggml_context * ctx, 
     }
     ggml_tensor * x_tcb = ggml_permute(ctx, x_c80_t_b, 1, 0, 2, 3);
     x_tcb               = ggml_cont(ctx, x_tcb);
-    ggml_tensor * h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, x_tcb, conv0_weight, conv0_bias);
+    ggml_tensor * h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, x_tcb, conv0_weight, conv0_bias, cpu_dot);
     if (!h) {
         return nullptr;
     }
     h = ggml_elu(ctx, h);
-    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv1_weight, conv1_bias);
+    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv1_weight, conv1_bias, cpu_dot);
     if (!h) {
         return nullptr;
     }
     h = ggml_elu(ctx, h);
-    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv2_weight, conv2_bias);
+    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv2_weight, conv2_bias, cpu_dot);
     if (!h) {
         return nullptr;
     }
     h = ggml_elu(ctx, h);
-    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv3_weight, conv3_bias);
+    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv3_weight, conv3_bias, cpu_dot);
     if (!h) {
         return nullptr;
     }
     h = ggml_elu(ctx, h);
-    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv4_weight, conv4_bias);
+    h = hg_f0_predictor_conv1d_k3_p1_f32(ctx, h, conv4_weight, conv4_bias, cpu_dot);
     if (!h) {
         return nullptr;
     }
@@ -5809,6 +5894,7 @@ void hg2_hift_generator::pack_weights_cpu() {
     hg_pack_deconv_weights(up_cpu[0], up0_weight, HG2_UPSAMPLE_0, 4, 1.0f, lrelu_slope);
     hg_pack_deconv_weights(up_cpu[1], up1_weight, HG2_UPSAMPLE_1, 3, 1.0f / 3.0f, lrelu_slope);
     hg_pack_deconv_weights(up_cpu[2], up2_weight, HG2_UPSAMPLE_2, 2, 1.0f / 3.0f, lrelu_slope);
+    f0_pred.cpu_dot = true;
     hg_pack_conv(conv_pre_cpu, conv_pre_weight, 1, 1, 3, HG2_ACT_NONE, 1.0f, 0.0f);
     hg_pack_conv(conv_post_cpu, conv_post_weight, 1, 1, 3, HG2_ACT_LEAKY, 1.0f / 3.0f, 0.01f);
     hg_pack_conv(source_down_cpu[0], source_down0_weight, HG2_UPSAMPLE_1 * HG2_UPSAMPLE_2, 1, 7, HG2_ACT_NONE, 1.0f, 0.0f);
