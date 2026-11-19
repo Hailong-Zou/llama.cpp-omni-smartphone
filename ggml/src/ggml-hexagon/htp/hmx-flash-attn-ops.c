@@ -1393,11 +1393,10 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
     const uint32_t nev0 = v->ne[0];  // head_dim (DV)
 
-    // HMX tiles the head dims in units of 32. Other head dims (72) are zero-padded in VTCM, DK to a multiple of
-    // 32 and DV to a multiple of 64 (the V interleave writes two dim tiles per step): zero Q/K columns add
-    // nothing to QK^T, and zero V columns only add O columns that the O store drops.
+    // HMX tiles the head dims in units of 32. Other head dims (72) are zero-padded to a multiple of 32 in VTCM:
+    // zero Q/K columns add nothing to QK^T, and zero V columns only add O columns that the O store drops.
     const uint32_t DK = neq0 % 32 ? hex_round_up(neq0, 32) : neq0;
-    const uint32_t DV = nev0 % 32 ? hex_round_up(nev0, 64) : nev0;
+    const uint32_t DV = nev0 % 32 ? hex_round_up(nev0, 32) : nev0;
 
     // GQA factor
     const uint32_t n_kv_heads = k->ne[2];

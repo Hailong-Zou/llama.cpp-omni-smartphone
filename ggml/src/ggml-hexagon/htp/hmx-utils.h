@@ -179,7 +179,9 @@ static inline void hmx_interleave_cols_to_tiles(__fp16 * restrict tiles_out,
                 HVX_Vector     v1             = *pv_in1++;
                 HVX_VectorPair vp             = Q6_W_vshuff_VVR(v1, v0, -2);
                 ((HVX_Vector *) tb0)[r1_half] = Q6_V_lo_W(vp);
-                ((HVX_Vector *) tb1)[r1_half] = Q6_V_hi_W(vp);
+                if (c + 32 < head_dim) {  // a head_dim of 32 * odd ends with one dim tile
+                    ((HVX_Vector *) tb1)[r1_half] = Q6_V_hi_W(vp);
+                }
                 tb0 += tb_step;
                 tb1 += tb_step;
             }
@@ -189,7 +191,9 @@ static inline void hmx_interleave_cols_to_tiles(__fp16 * restrict tiles_out,
                 HVX_Vector     v0             = *pv_in0++;
                 HVX_VectorPair vp             = Q6_W_vshuff_VVR(vzero, v0, -2);
                 ((HVX_Vector *) tb0)[r1_half] = Q6_V_lo_W(vp);
-                ((HVX_Vector *) tb1)[r1_half] = Q6_V_hi_W(vp);
+                if (c + 32 < head_dim) {
+                    ((HVX_Vector *) tb1)[r1_half] = Q6_V_hi_W(vp);
+                }
                 tb0 += tb_step;
                 tb1 += tb_step;
             }
