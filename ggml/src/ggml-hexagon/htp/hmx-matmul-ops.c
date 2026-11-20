@@ -1585,6 +1585,25 @@ int hmx_matmul_f16_f32_batched(struct htp_context *ctx, const hmx_matmul_f16_f32
 
 //
 
+typedef struct {
+    __fp16 *       dst;
+    const __fp16 * src;
+    int            n_cols;
+    int            k;
+} hmx_interleave_rows_args_t;
+
+// hmx_interleave_rows_to_tiles over all threads, an even number of rows each
+static void hmx_interleave_rows_worker_fn(unsigned int n, unsigned int i, void *data) {
+    const hmx_interleave_rows_args_t *args = (const hmx_interleave_rows_args_t *) data;
+
+    const int rows_per_t = hex_align_up(hmx_ceil_div(args->n_cols, n), 2);
+    const int start      = i * rows_per_t;
+    const int end        = hex_smin(start + rows_per_t, args->n_cols);
+    if (start < end) {
+        hmx_interleave_rows_to_tiles(args->dst, args->src, args->n_cols, args->k, args->k, start, end);
+    }
+}
+
 int hmx_matmul_f16_f32(struct htp_context *ctx, float *restrict dst, const float *restrict activation,
                                 const __fp16 *restrict permuted_weight, int m, int k, int n,
                                 int act_stride, int weight_stride) {
@@ -1715,7 +1734,8 @@ int hmx_matmul_f16_f32(struct htp_context *ctx, float *restrict dst, const float
                 }
 
                 // interleave row-major fp16 from scratch into tile-major in vtcm_weight
-                hmx_interleave_rows_to_tiles(vtcm_weight, (const __fp16 *) buf_curr, n_cols, k, k, 0, n_cols);
+                hmx_interleave_rows_args_t iargs = { vtcm_weight, (const __fp16 *) buf_curr, (int) n_cols, k };
+                worker_pool_run_func(ctx->worker_pool, hmx_interleave_rows_worker_fn, &iargs, ctx->n_threads);
 
                 hex_swap_ptr(&buf_curr, &buf_next);
             }
