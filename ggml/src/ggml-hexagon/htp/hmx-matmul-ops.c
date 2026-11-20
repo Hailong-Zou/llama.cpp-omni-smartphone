@@ -1069,7 +1069,7 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
     const size_t size_per_mn = 2 * sizeof(__fp16);             // O x 2 (output double buffer)
 
     size_t m_chunk_n_rows = 0, n_chunk_n_cols = 0;
-    if (hmx_compute_chunks(vtcm_budget, /*overhead=*/256, size_per_n, /*per_m=*/vec_dot_size, size_per_mn,
+    if (hmx_compute_chunks(vtcm_budget, /*overhead=*/256 + 7 * HMX_FP16_TILE_SIZE, size_per_n, /*per_m=*/vec_dot_size, size_per_mn,
                            hex_align_up(m, HMX_FP16_TILE_N_ROWS), n,
                            /*m_block_cost=*/(size_t) n * 3,
                            /*n_block_cost=*/(size_t) m * 2, &m_chunk_n_rows, &n_chunk_n_cols, &vtcm_used)) {
