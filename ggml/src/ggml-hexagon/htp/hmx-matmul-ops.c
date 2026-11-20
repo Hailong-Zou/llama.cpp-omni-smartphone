@@ -779,142 +779,7 @@ static inline void hmx_matmul_job_init(hmx_matmul_job_t * job,
     job->n_dot_tiles = n_dot_tiles;
 }
 
-// output : fp16 -> f32p
-
-static void transfer_output_chunk_fp16_to_fp32(float *restrict dst, const __fp16 *restrict vtcm_src, int n_rows, int n_cols, int n) {
-    assert(n_cols % HMX_FP16_TILE_N_COLS == 0);
-    const size_t tile_row_stride = (n_cols / HMX_FP16_TILE_N_COLS) * HMX_FP16_TILE_N_ELMS;
-
-    const HVX_Vector one = hvx_vec_splat_f16(1.0);
-
-    for (size_t r = 0; r < n_rows; r += 2) {
-        const size_t r0 = r / HMX_FP16_TILE_N_ROWS;
-        const size_t r1 = (r % HMX_FP16_TILE_N_ROWS) / 2;  // index of the row pair within the tile
-        const __fp16 *row_base = vtcm_src + r0 * tile_row_stride;
-        float *output_row_base = dst + r * n;  // global memory row base for row r (and r+1)
-
-        #pragma unroll(4)
-        for (size_t c = 0; c < n_cols; c += HMX_FP16_TILE_N_COLS) {
-            const size_t c0 = c / HMX_FP16_TILE_N_COLS;
-            const __fp16 *tile = row_base + c0 * HMX_FP16_TILE_N_ELMS;
-            HVX_Vector v = ((const HVX_Vector *) tile)[r1];
-            HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
-
-            volatile HVX_Vector *pv_out0 = (volatile HVX_Vector *) (output_row_base + c + 0);
-            volatile HVX_Vector *pv_out1 = (volatile HVX_Vector *) (output_row_base + c + n);  // next row in global memory
-
-            *pv_out0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
-            if (r + 1 < n_rows) {
-                *pv_out1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
-            }
-        }
-    }
-}
-
-typedef struct {
-    const __fp16  *vtcm_src;
-    float         *dst;
-    int            n_tasks;
-    int            n_tot_chunks;
-    int            n_chunks_per_task;
-    int            n_cols;
-    int            n;  // DDR row stride (total output columns)
-    int            n_group;
-    size_t         src_gstride;  // elements between the heads of a group (VTCM)
-    size_t         dst_gstride;  // elements between the heads of a group (DDR)
-} output_transfer_task_state_t;
-
-static void transfer_output_chunk_worker_fn(unsigned int n, unsigned int i, void *data) {
-    output_transfer_task_state_t *st = (output_transfer_task_state_t *) data;
-
-    for (unsigned int task_id = i; task_id < (unsigned int)(st->n_tasks * st->n_group); task_id += n) {
-        int    g          = task_id / st->n_tasks;
-        int    chunk_idx  = (task_id % st->n_tasks) * st->n_chunks_per_task;
-        size_t chunk_size = hex_smin(st->n_tot_chunks - chunk_idx, st->n_chunks_per_task);
-
-        float        *dst      = st->dst      + g * st->dst_gstride + chunk_idx * st->n;
-        const __fp16 *vtcm_src = st->vtcm_src + g * st->src_gstride + chunk_idx * st->n_cols;
-        transfer_output_chunk_fp16_to_fp32(dst, vtcm_src, chunk_size, st->n_cols, st->n);
-    }
-}
-
-static void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, const __fp16 *vtcm_src,
-                                              int n_rows, int n_cols, int n, int n_group, size_t src_gstride,
-                                              size_t dst_gstride) {
-    assert(n_cols % HMX_FP16_TILE_N_COLS == 0);
-
-    size_t n_tot_chunks      = n_rows;
-    size_t n_chunks_per_task = HMX_FP16_TILE_N_ROWS;  // must be multiple of HMX_FP16_TILE_N_ROWS (32)
-
-    output_transfer_task_state_t state;
-    state.n_tasks           = (n_tot_chunks + n_chunks_per_task - 1) / n_chunks_per_task;
-    state.n_tot_chunks      = n_tot_chunks;
-    state.n_chunks_per_task = n_chunks_per_task;
-    state.dst               = dst;
-    state.vtcm_src          = vtcm_src;
-    state.n_cols            = n_cols;
-    state.n                 = n;
-    state.n_group           = n_group;
-    state.src_gstride       = src_gstride;
-    state.dst_gstride       = dst_gstride;
-
-    worker_pool_run_func(ctx->worker_pool, transfer_output_chunk_worker_fn, &state, ctx->n_threads);
-}
-
 // activations : fp32 -> fp16
-
-static void transfer_activation_chunk_fp32_to_fp16(__fp16 *restrict vtcm_dst, const float *restrict src, int n_rows, int k_block, int k_stride) {
-    const int n_rows_padded = hex_align_up(n_rows, HMX_FP16_TILE_N_ROWS);
-    const int n_rows_tiled  = (n_rows / HMX_FP16_TILE_N_ROWS) * HMX_FP16_TILE_N_ROWS;
-
-    int r = 0;
-
-    #pragma unroll(2)
-    for (r = 0; r < n_rows_tiled; r += 2) {
-        int r0 = r / HMX_FP16_TILE_N_ROWS;  // tile row index
-        int r1 = r % HMX_FP16_TILE_N_ROWS;  // intra-tile row idx
-
-        const HVX_Vector *pv_in0 = (const HVX_Vector *) (src + (r + 0) * k_stride);
-        const HVX_Vector *pv_in1 = (const HVX_Vector *) (src + (r + 1) * k_stride);
-        for (int c = 0; c < k_block; c += 32) {
-            HVX_Vector v0 = *pv_in0++;
-            HVX_Vector v1 = *pv_in1++;
-
-            HVX_Vector v_out = hvx_vec_f32_to_f16_shuff(v0, v1);
-
-            // compute output position
-            int c0       = c / HMX_FP16_TILE_N_COLS;  // tile column index
-            int tile_idx = r0 * (k_block / HMX_FP16_TILE_N_COLS) + c0;
-
-            HVX_Vector *tile = (HVX_Vector *) (vtcm_dst + tile_idx * HMX_FP16_TILE_N_ELMS);
-            tile[r1 / 2]     = v_out;
-        }
-    }
-
-    for (; r < n_rows_padded; r += 2) {
-        int r0 = r / HMX_FP16_TILE_N_ROWS;  // tile row index
-        int r1 = r % HMX_FP16_TILE_N_ROWS;  // intra-tile row idx
-
-        const bool row0_valid = r       < n_rows;
-        const bool row1_valid = (r + 1) < n_rows;
-
-        const HVX_Vector *pv_in0 = row0_valid ? (const HVX_Vector *) (src + (r + 0) * k_stride) : NULL;
-        const HVX_Vector *pv_in1 = row1_valid ? (const HVX_Vector *) (src + (r + 1) * k_stride) : NULL;
-        for (int c = 0; c < k_block; c += 32) {
-            HVX_Vector v0 = row0_valid ? *pv_in0++ : Q6_V_vzero();
-            HVX_Vector v1 = row1_valid ? *pv_in1++ : Q6_V_vzero();
-
-            HVX_Vector v_out = hvx_vec_f32_to_f16_shuff(v0, v1);
-
-            // compute output position
-            int c0       = c / HMX_FP16_TILE_N_COLS;  // tile column index
-            int tile_idx = r0 * (k_block / HMX_FP16_TILE_N_COLS) + c0;
-
-            HVX_Vector *tile = (HVX_Vector *) (vtcm_dst + tile_idx * HMX_FP16_TILE_N_ELMS);
-            tile[r1 / 2]     = v_out;
-        }
-    }
-}
 
 typedef struct {
     __fp16      *dst;
@@ -925,39 +790,6 @@ typedef struct {
     int          k_block;
     int          k_stride;
 } activation_transfer_task_state_t;
-
-static void transfer_activation_chunk_worker_fn(unsigned int n, unsigned int i, void *data) {
-    activation_transfer_task_state_t *st = (activation_transfer_task_state_t *) data;
-
-    for (unsigned int task_id = i; task_id < (unsigned int)st->n_tasks; task_id += n) {
-        // one chunk: one row
-        int    chunk_idx  = task_id * st->n_chunks_per_task;
-        size_t chunk_size = hex_smin(st->n_tot_chunks - chunk_idx, st->n_chunks_per_task);
-
-        __fp16      *dst = st->dst + chunk_idx * st->k_block;
-        const float *src = st->src + chunk_idx * st->k_stride;
-        transfer_activation_chunk_fp32_to_fp16(dst, src, chunk_size, st->k_block, st->k_stride);
-    }
-}
-
-static void transfer_activation_chunk_threaded(struct htp_context *ctx, __fp16 *dst, const float *src, int n_rows, int k_block, int k_stride) {
-    assert(k_block % HMX_FP16_TILE_N_COLS == 0 && k_stride % HMX_FP16_TILE_N_COLS == 0);
-    assert(VLEN == 32 * sizeof(float));
-
-    size_t n_tot_chunks      = n_rows;
-    size_t n_chunks_per_task = 32;  // must be multiple of 32 to ensure correct destination address
-
-    activation_transfer_task_state_t state;
-    state.n_tasks           = (n_tot_chunks + n_chunks_per_task - 1) / n_chunks_per_task;
-    state.n_tot_chunks      = n_tot_chunks;
-    state.n_chunks_per_task = n_chunks_per_task;
-    state.dst               = dst;
-    state.src               = src;
-    state.k_block           = k_block;
-    state.k_stride          = k_stride;
-
-    worker_pool_run_func(ctx->worker_pool, transfer_activation_chunk_worker_fn, &state, ctx->n_threads);
-}
 
 // 16 vectors as a 16 x 32 word matrix: one round moves word bit 4 into the vector index and the top bit of
 // the vector index into word bit 0 (elem_bytes 4), or into word bit 4 (elem_bytes 64)
@@ -1031,6 +863,9 @@ typedef struct {
     int           n_rows;
     int           n_cols;
     int           n;           // DDR row stride (total output columns)
+    int           n_group;     // heads, src_gstride (VTCM) and dst_gstride (DDR) elements apart
+    size_t        src_gstride;
+    size_t        dst_gstride;
 } output_transpose_state_t;
 
 // quantized path output: four word rounds turn a W x A^T tile (vector j = n pair j) into vector i = rows 2i, 2i+1.
@@ -1041,19 +876,21 @@ static void transfer_output_transposed_worker_fn(unsigned int nth, unsigned int 
     const int   n_m_tiles = hmx_ceil_div(st->n_rows, HMX_FP16_TILE_N_ROWS);
     const int   n_n_tiles = st->n_cols / HMX_FP16_TILE_N_COLS;
     const int   n_tiles   = n_n_tiles * n_m_tiles;
-    const int   t_end     = n_tiles * (ith + 1) / nth;
+    const int   t_end     = n_tiles * st->n_group * (ith + 1) / nth;
     HVX_Vector *stage     = st->vtcm_stage + ith * 16 * n_n_tiles;
 
-    for (int t = n_tiles * ith / nth; t < t_end;) {
-        const int c  = t / n_n_tiles;
-        const int c0 = t % n_n_tiles;
-        const int c1 = hex_smin(n_n_tiles, c0 + t_end - t);
+    for (int t = n_tiles * st->n_group * ith / nth; t < t_end;) {
+        const __fp16 *vtcm_src = st->vtcm_src + (t / n_tiles) * st->src_gstride;
+        float        *dst      = st->dst + (t / n_tiles) * st->dst_gstride;
+        const int     c        = t % n_tiles / n_n_tiles;
+        const int     c0       = t % n_n_tiles;
+        const int     c1       = hex_smin(n_n_tiles, c0 + t_end - t);
 
         for (int r = c0; r < c1; ++r) {
             HVX_Vector v[16];
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                v[j] = ((const HVX_Vector *) (st->vtcm_src + (r * n_m_tiles + c) * HMX_FP16_TILE_N_ELMS))[j];
+                v[j] = ((const HVX_Vector *) (vtcm_src + (r * n_m_tiles + c) * HMX_FP16_TILE_N_ELMS))[j];
             }
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -1067,7 +904,7 @@ static void transfer_output_transposed_worker_fn(unsigned int nth, unsigned int 
 
         const int m0 = c * HMX_FP16_TILE_N_ROWS;
         for (int j = 0; j < 16 && m0 + 2 * j < st->n_rows; ++j) {
-            float *out = st->dst + (m0 + 2 * j) * st->n + c0 * HMX_FP16_TILE_N_COLS;
+            float *out = dst + (m0 + 2 * j) * st->n + c0 * HMX_FP16_TILE_N_COLS;
             for (int r = 0; r < c1 - c0; ++r) {
                 HVX_VectorPair vp = hvx_vec_f16_to_f32(stage[j * n_n_tiles + r]);
                 *(HVX_Vector *) (out + r * HMX_FP16_TILE_N_COLS) = Q6_V_lo_W(vp);
@@ -1319,7 +1156,7 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
             // D_i: store output (multi-thread HVX, parallel with C_{i+1})
             float *output_chunk = dst + (mr * n + nc);
             output_transpose_state_t ost = { (const __fp16 *) vtcm_output_bufs[i % 2], vtcm_out_stage, output_chunk,
-                                             (int) n_rows, (int) n_cols, n };
+                                             (int) n_rows, (int) n_cols, n, 1, 0, 0 };
             worker_pool_run_func(ctx->worker_pool, transfer_output_transposed_worker_fn, &ost, ctx->n_threads);
 
             // B_{i+2}: (multi-thread HVX, parallel with C_{i+1})
@@ -1357,26 +1194,41 @@ typedef struct {
     int            k;
 } hmx_interleave_rows_args_t;
 
-// hmx_interleave_rows_to_tiles over all threads, an even number of rows each
-static void hmx_interleave_rows_worker_fn(unsigned int n, unsigned int i, void *data) {
+// B: the F16 weight rows as HMX activation rows (HMX computes W x A^T), like the dequantized quantized weights: one
+// vshuff interleaves a row pair per k for two k tiles. A task is a 32 row x 64 k block; n_cols is a multiple of 32.
+static void hmx_f16_weight_rows_worker_fn(unsigned int n, unsigned int i, void *data) {
     const hmx_interleave_rows_args_t *args = (const hmx_interleave_rows_args_t *) data;
 
-    const int rows_per_t = hex_align_up(hmx_ceil_div(args->n_cols, n), 2);
-    const int start      = i * rows_per_t;
-    const int end        = hex_smin(start + rows_per_t, args->n_cols);
-    if (start < end) {
-        hmx_interleave_rows_to_tiles(args->dst, args->src, args->n_cols, args->k, args->k, start, end);
+    const int n_k_tiles = args->k / HMX_FP16_TILE_N_COLS;
+    const int n_k_pairs = hmx_ceil_div(n_k_tiles, 2);
+    const int n_tasks   = args->n_cols / HMX_FP16_TILE_N_ROWS * n_k_pairs;
+    const int t_end     = n_tasks * (i + 1) / n;
+
+    for (int t = n_tasks * i / n; t < t_end; ++t) {
+        const int                ct  = t / n_k_pairs;
+        const int                kt  = t % n_k_pairs * 2;
+        const __fp16 *restrict   src = args->src + ct * HMX_FP16_TILE_N_ROWS * args->k + kt * HMX_FP16_TILE_N_COLS;
+        HVX_Vector *restrict     dst = (HVX_Vector *) (args->dst + (ct * n_k_tiles + kt) * HMX_FP16_TILE_N_ELMS);
+        const bool               two = kt + 1 < n_k_tiles;
+        for (int r = 0; r < HMX_FP16_TILE_N_ROWS / 2; ++r) {
+            HVX_VectorPair p = Q6_W_vshuff_VVR(hvx_vmemu(src + (2 * r + 1) * args->k), hvx_vmemu(src + 2 * r * args->k), -2);
+            dst[r] = Q6_V_lo_W(p);
+            if (two) {
+                dst[r + 16] = Q6_V_hi_W(p);
+            }
+        }
     }
 }
 
-// HMX job of the F16 path: one weight chunk times the activations of every head of the group
+// HMX job of the F16 path: one weight chunk (the HMX activation operand) times the activations (the HMX weight
+// operand) of every head of the group
 typedef struct {
     __fp16 *       output;
-    const __fp16 * activation;
     const __fp16 * weight;
+    const __fp16 * activation;
     const __fp16 * scales;
-    int            n_row_tiles;
-    int            n_col_tiles;
+    int            n_weight_tiles;
+    int            n_act_tiles;
     int            n_dot_tiles;
     int            n_group;
     size_t         act_gstride;  // elements between the heads in VTCM
@@ -1386,8 +1238,8 @@ typedef struct {
 static void hmx_f16_job_fn(void * data) {
     const hmx_f16_job_t * job = (const hmx_f16_job_t *) data;
     for (int g = 0; g < job->n_group; ++g) {
-        core_dot_chunk_fp16(job->output + g * job->out_gstride, job->activation + g * job->act_gstride, job->weight,
-                            job->scales, job->n_row_tiles, job->n_col_tiles, job->n_dot_tiles);
+        core_dot_chunk_fp16(job->output + g * job->out_gstride, job->weight, job->activation + g * job->act_gstride,
+                            job->scales, job->n_weight_tiles, job->n_act_tiles, job->n_dot_tiles);
     }
 }
 
@@ -1399,22 +1251,23 @@ static void hmx_f16_weight_dma_push(struct htp_context *ctx, void *vtcm_dst, con
                    weight_stride * sizeof(__fp16), k * sizeof(__fp16), hex_smin(n - c0, n_chunk_n_cols));
 }
 
-// B_j: wait for weight chunk j, interleave it into tiles on all threads, then load chunk j + 2 into its DMA buffer
+// B_j: wait for weight chunk j, bring it into tiles on all threads, then load chunk j + 2 into its DMA buffer
 static void hmx_f16_weight_chunk(struct htp_context *ctx, __fp16 *vtcm_tiles, void * const *vtcm_dma,
                                  const __fp16 *weight, int weight_stride, int k, int n, int n_chunk_n_cols, int j) {
     dma_queue_pop(ctx->dma[0]);
     hmx_interleave_rows_args_t iargs = { vtcm_tiles, (const __fp16 *) vtcm_dma[j % 2],
                                          hex_smin(n - j * n_chunk_n_cols, n_chunk_n_cols), k };
-    worker_pool_run_func(ctx->worker_pool, hmx_interleave_rows_worker_fn, &iargs, ctx->n_threads);
+    worker_pool_run_func(ctx->worker_pool, hmx_f16_weight_rows_worker_fn, &iargs, ctx->n_threads);
     if ((j + 2) * n_chunk_n_cols < n) {
         hmx_f16_weight_dma_push(ctx, vtcm_dma[j % 2], weight, weight_stride, k, n, n_chunk_n_cols, j + 2);
     }
 }
 
-// F16 weights x F32 activations of n_group heads that share the weights (GQA heads, CFG batch). The weights are
-// loaded once per m chunk and go by n chunks through a pipeline: DMA (A), interleave into tiles on the HVX threads
-// (B), HMX for all heads on the HMX queue (C), output to DDR on the HVX threads (D). C_j overlaps D_(j-1) and
-// B_(j+1); the DMA of chunk j + 2 overlaps both.
+// F16 weights x F32 activations of n_group heads that share the weights (GQA heads, CFG batch). HMX computes
+// W x A^T, as in the quantized path: the weight rows are HMX activation rows (a row pair vshuff, no transpose), the
+// activations and the output are transposed in registers. The weights are loaded once per m chunk and go by n
+// chunks through a pipeline: DMA (A), tiles on the HVX threads (B), HMX for all heads on the HMX queue (C), output
+// to DDR on the HVX threads (D). C_j overlaps D_(j-1) and B_(j+1); the DMA of chunk j + 2 overlaps both.
 static int hmx_matmul_f16_f32_group(struct htp_context *ctx, float *dst, const float *activation,
                                     const __fp16 *weight, int m, int k, int n, int act_stride, int weight_stride,
                                     int dst_stride, int n_group, size_t act_gstride, size_t dst_gstride) {
@@ -1427,8 +1280,8 @@ static int hmx_matmul_f16_f32_group(struct htp_context *ctx, float *dst, const f
     const size_t f32_scratch_per_m  = use_dma_activation ? (size_t) k * sizeof(float) : 0;
 
     size_t m_chunk_n_rows = 0, n_chunk_n_cols = 0, vtcm_used = 0;
-    if (hmx_compute_chunks(vtcm_budget, /*overhead=*/256 + 9 * HMX_FP16_TILE_SIZE,
-                           /*per_n=*/4 * vec_dot_size,                                  // 2 DMA + 2 tile buffers
+    if (hmx_compute_chunks(vtcm_budget, /*overhead=*/256 + 10 * HMX_FP16_TILE_SIZE,
+                           /*per_n=*/4 * vec_dot_size + ctx->n_threads * HMX_FP16_TILE_N_ROWS * sizeof(__fp16),  // 2 DMA + 2 tile buffers + output stage
                            /*per_m=*/n_group * vec_dot_size + f32_scratch_per_m,        // A + optional F32 scratch
                            /*per_mn=*/2 * n_group * sizeof(__fp16),                     // 2 output buffers
                            hex_align_up(m, HMX_FP16_TILE_N_ROWS), n,
@@ -1454,6 +1307,7 @@ static int hmx_matmul_f16_f32_group(struct htp_context *ctx, float *dst, const f
     __fp16  *vtcm_activation = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr,
                                    hex_align_up(n_group * act_head_size * sizeof(__fp16), HMX_FP16_TILE_SIZE));
     __fp16  *vtcm_scales     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 256);
+    void    *vtcm_out_stage  = vtcm_seq_alloc(&vtcm_ptr, ctx->n_threads * n_chunk_n_cols * HMX_FP16_TILE_N_ROWS * sizeof(__fp16));
     float   *vtcm_f32_act    = use_dma_activation ? (float *) vtcm_seq_alloc(&vtcm_ptr,
                                    hex_align_up(m_chunk_n_rows * f32_scratch_per_m, HMX_FP16_TILE_SIZE)) : NULL;
     if ((size_t) (vtcm_ptr - (uint8_t *) ctx->vtcm_base) > vtcm_budget) {
@@ -1486,11 +1340,11 @@ static int hmx_matmul_f16_f32_group(struct htp_context *ctx, float *dst, const f
                 dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_f32_act, activation_chunk), row_bytes,
                                (size_t) act_stride * sizeof(float), row_bytes, n_rows);
                 dma_queue_pop(ctx->dma[0]);
-                transfer_activation_chunk_threaded(ctx, vtcm_activation + g * act_head_size, vtcm_f32_act, n_rows, k, k);
-            } else {
-                transfer_activation_chunk_threaded(ctx, vtcm_activation + g * act_head_size, activation_chunk, n_rows,
-                                                   k, act_stride);
             }
+            activation_transfer_task_state_t st = { vtcm_activation + g * act_head_size,
+                                                    use_dma_activation ? vtcm_f32_act : activation_chunk, 0,
+                                                    (int) n_rows, 0, k, use_dma_activation ? k : act_stride };
+            worker_pool_run_func(ctx->worker_pool, transfer_activation_weight_tiles_worker_fn, &st, ctx->n_threads);
         }
         if (use_dma_activation) {
             for (int j = 0; j < 2 && j < n_chunk_cnt; ++j) {
@@ -1502,10 +1356,10 @@ static int hmx_matmul_f16_f32_group(struct htp_context *ctx, float *dst, const f
         for (int j = 0; j < 2 && j < n_chunk_cnt; ++j) {
             hmx_f16_weight_chunk(ctx, vtcm_tiles[j], vtcm_dma, weight, weight_stride, k, n, n_chunk_n_cols, j);
             if (j == 0) {
-                jobs[0] = (hmx_f16_job_t) { vtcm_output[0], vtcm_activation, vtcm_tiles[0], vtcm_scales,
-                                            hmx_ceil_div(n_rows, HMX_FP16_TILE_N_ROWS),
-                                            hmx_ceil_div(hex_smin(n, n_chunk_n_cols), HMX_FP16_TILE_N_COLS), k / 32,
-                                            n_group, act_head_size, out_head_size };
+                jobs[0] = (hmx_f16_job_t) { vtcm_output[0], vtcm_tiles[0], vtcm_activation, vtcm_scales,
+                                            hex_smin(n, n_chunk_n_cols) / HMX_FP16_TILE_N_COLS,
+                                            hmx_ceil_div(n_rows, HMX_FP16_TILE_N_ROWS), k / 32, n_group,
+                                            act_head_size, out_head_size };
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_f16_job_fn, &jobs[0]));
             }
         }
@@ -1520,14 +1374,15 @@ static int hmx_matmul_f16_f32_group(struct htp_context *ctx, float *dst, const f
                 jobs[(i + 1) % 2] = jobs[i % 2];
                 jobs[(i + 1) % 2].output      = vtcm_output[(i + 1) % 2];
                 jobs[(i + 1) % 2].weight      = vtcm_tiles[(i + 1) % 2];
-                jobs[(i + 1) % 2].n_col_tiles = hmx_ceil_div(hex_smin(n - nc - n_chunk_n_cols, n_chunk_n_cols),
-                                                             HMX_FP16_TILE_N_COLS);
+                jobs[(i + 1) % 2].n_weight_tiles = hex_smin(n - nc - n_chunk_n_cols, n_chunk_n_cols) /
+                                                   HMX_FP16_TILE_N_COLS;
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_f16_job_fn, &jobs[(i + 1) % 2]));
             }
 
-            transfer_output_chunk_threaded(ctx, dst + mr * dst_stride + nc, vtcm_output[i % 2], n_rows,
-                                           hex_smin(n - nc, n_chunk_n_cols), dst_stride, n_group, out_head_size,
-                                           dst_gstride);
+            output_transpose_state_t ost = { vtcm_output[i % 2], vtcm_out_stage, dst + mr * dst_stride + nc,
+                                             (int) n_rows, hex_smin(n - nc, n_chunk_n_cols), dst_stride, n_group,
+                                             out_head_size, dst_gstride };
+            worker_pool_run_func(ctx->worker_pool, transfer_output_transposed_worker_fn, &ost, ctx->n_threads);
 
             if (i + 2 < n_chunk_cnt) {
                 hmx_f16_weight_chunk(ctx, vtcm_tiles[i % 2], vtcm_dma, weight, weight_stride, k, n, n_chunk_n_cols,
