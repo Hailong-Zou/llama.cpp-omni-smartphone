@@ -86,7 +86,7 @@ static inline void hex_l2fetch(const void * p, uint32_t width, uint32_t stride, 
 }
 
 #define HEX_L2_LINE_SIZE  64
-#define HEX_L2_FLUSH_SIZE (128 * 1024)
+#define HEX_L2_FLUSH_SIZE (1024 * 1024)
 
 static inline void hex_l2flush(void * addr, size_t size) {
     if (size > HEX_L2_FLUSH_SIZE) {
