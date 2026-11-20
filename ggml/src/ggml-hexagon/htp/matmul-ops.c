@@ -153,18 +153,22 @@ static inline HVX_Vector_x8 hvx_vec_load_iq4nlx4x8_partial(const uint8_t * restr
 
 // q4x4x2 and q8x4x2 are the flat q4/8_0 formats where all quants are stored first followed by all scales
 
+// The quantizers write the quants of whole blocks, nb * qk bytes from the row start; for ne not a multiple of qk that
+// is more than the ne quant bytes, so the row also has room for them (else they overwrite the start of the next row,
+// or past the last row the quantizer's temp rows in the src0 spad).
+
 static inline size_t q8x4x2_row_size(uint32_t ne) {
     // ensures perfect alignment of quants and full row
     const uint32_t qk = QK_Q8_0x4x2;
     const uint32_t nb = (ne + qk - 1) / qk;
-    return hex_round_up(ne + nb * 8 * sizeof(__fp16), 128);
+    return hex_round_up(MAX(ne + nb * 8 * sizeof(__fp16), nb * qk), 128);
 }
 
 static inline size_t q8_1x4x2_row_size(uint32_t ne) {
     // ensures perfect alignment of quants and full row
     const uint32_t qk = QK_Q8_0x4x2;
     const uint32_t nb = (ne + qk - 1) / qk;
-    return hex_round_up(ne + nb * 8 * 2 * sizeof(__fp16), 128);
+    return hex_round_up(MAX(ne + nb * 8 * 2 * sizeof(__fp16), nb * qk), 128);
 }
 
 static inline HVX_Vector_x8 hvx_vec_load_q4x4x8_full(const uint8_t * restrict ptr) {
