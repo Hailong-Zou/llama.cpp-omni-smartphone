@@ -819,23 +819,28 @@ typedef struct {
     int            n_chunks_per_task;
     int            n_cols;
     int            n;  // DDR row stride (total output columns)
+    int            n_group;
+    size_t         src_gstride;  // elements between the heads of a group (VTCM)
+    size_t         dst_gstride;  // elements between the heads of a group (DDR)
 } output_transfer_task_state_t;
 
 static void transfer_output_chunk_worker_fn(unsigned int n, unsigned int i, void *data) {
     output_transfer_task_state_t *st = (output_transfer_task_state_t *) data;
 
-    for (unsigned int task_id = i; task_id < (unsigned int)st->n_tasks; task_id += n) {
-        int    chunk_idx  = task_id * st->n_chunks_per_task;
+    for (unsigned int task_id = i; task_id < (unsigned int)(st->n_tasks * st->n_group); task_id += n) {
+        int    g          = task_id / st->n_tasks;
+        int    chunk_idx  = (task_id % st->n_tasks) * st->n_chunks_per_task;
         size_t chunk_size = hex_smin(st->n_tot_chunks - chunk_idx, st->n_chunks_per_task);
 
-        float        *dst      = st->dst      + chunk_idx * st->n;
-        const __fp16 *vtcm_src = st->vtcm_src + chunk_idx * st->n_cols;
+        float        *dst      = st->dst      + g * st->dst_gstride + chunk_idx * st->n;
+        const __fp16 *vtcm_src = st->vtcm_src + g * st->src_gstride + chunk_idx * st->n_cols;
         transfer_output_chunk_fp16_to_fp32(dst, vtcm_src, chunk_size, st->n_cols, st->n);
     }
 }
 
 static void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, const __fp16 *vtcm_src,
-                                              int n_rows, int n_cols, int n) {
+                                              int n_rows, int n_cols, int n, int n_group, size_t src_gstride,
+                                              size_t dst_gstride) {
     assert(n_cols % HMX_FP16_TILE_N_COLS == 0);
 
     size_t n_tot_chunks      = n_rows;
@@ -849,6 +854,9 @@ static void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, 
     state.vtcm_src          = vtcm_src;
     state.n_cols            = n_cols;
     state.n                 = n;
+    state.n_group           = n_group;
+    state.src_gstride       = src_gstride;
+    state.dst_gstride       = dst_gstride;
 
     worker_pool_run_func(ctx->worker_pool, transfer_output_chunk_worker_fn, &state, ctx->n_threads);
 }
@@ -1342,6 +1350,197 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
 
 //
 
+typedef struct {
+    __fp16 *       dst;
+    const __fp16 * src;
+    int            n_cols;
+    int            k;
+} hmx_interleave_rows_args_t;
+
+// hmx_interleave_rows_to_tiles over all threads, an even number of rows each
+static void hmx_interleave_rows_worker_fn(unsigned int n, unsigned int i, void *data) {
+    const hmx_interleave_rows_args_t *args = (const hmx_interleave_rows_args_t *) data;
+
+    const int rows_per_t = hex_align_up(hmx_ceil_div(args->n_cols, n), 2);
+    const int start      = i * rows_per_t;
+    const int end        = hex_smin(start + rows_per_t, args->n_cols);
+    if (start < end) {
+        hmx_interleave_rows_to_tiles(args->dst, args->src, args->n_cols, args->k, args->k, start, end);
+    }
+}
+
+// HMX job of the F16 path: one weight chunk times the activations of every head of the group
+typedef struct {
+    __fp16 *       output;
+    const __fp16 * activation;
+    const __fp16 * weight;
+    const __fp16 * scales;
+    int            n_row_tiles;
+    int            n_col_tiles;
+    int            n_dot_tiles;
+    int            n_group;
+    size_t         act_gstride;  // elements between the heads in VTCM
+    size_t         out_gstride;
+} hmx_f16_job_t;
+
+static void hmx_f16_job_fn(void * data) {
+    const hmx_f16_job_t * job = (const hmx_f16_job_t *) data;
+    for (int g = 0; g < job->n_group; ++g) {
+        core_dot_chunk_fp16(job->output + g * job->out_gstride, job->activation + g * job->act_gstride, job->weight,
+                            job->scales, job->n_row_tiles, job->n_col_tiles, job->n_dot_tiles);
+    }
+}
+
+static void hmx_f16_weight_dma_push(struct htp_context *ctx, void *vtcm_dst, const __fp16 *weight, int weight_stride,
+                                    int k, int n, int n_chunk_n_cols, int j) {
+    const int c0 = j * n_chunk_n_cols;
+    // 2D DMA (n_cols rows x k fp16) to avoid 16-bit roiwidth overflow; the rows can be strided
+    dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_dst, weight + (size_t) c0 * weight_stride), k * sizeof(__fp16),
+                   weight_stride * sizeof(__fp16), k * sizeof(__fp16), hex_smin(n - c0, n_chunk_n_cols));
+}
+
+// B_j: wait for weight chunk j, interleave it into tiles on all threads, then load chunk j + 2 into its DMA buffer
+static void hmx_f16_weight_chunk(struct htp_context *ctx, __fp16 *vtcm_tiles, void * const *vtcm_dma,
+                                 const __fp16 *weight, int weight_stride, int k, int n, int n_chunk_n_cols, int j) {
+    dma_queue_pop(ctx->dma[0]);
+    hmx_interleave_rows_args_t iargs = { vtcm_tiles, (const __fp16 *) vtcm_dma[j % 2],
+                                         hex_smin(n - j * n_chunk_n_cols, n_chunk_n_cols), k };
+    worker_pool_run_func(ctx->worker_pool, hmx_interleave_rows_worker_fn, &iargs, ctx->n_threads);
+    if ((j + 2) * n_chunk_n_cols < n) {
+        hmx_f16_weight_dma_push(ctx, vtcm_dma[j % 2], weight, weight_stride, k, n, n_chunk_n_cols, j + 2);
+    }
+}
+
+// F16 weights x F32 activations of n_group heads that share the weights (GQA heads, CFG batch). The weights are
+// loaded once per m chunk and go by n chunks through a pipeline: DMA (A), interleave into tiles on the HVX threads
+// (B), HMX for all heads on the HMX queue (C), output to DDR on the HVX threads (D). C_j overlaps D_(j-1) and
+// B_(j+1); the DMA of chunk j + 2 overlaps both.
+static int hmx_matmul_f16_f32_group(struct htp_context *ctx, float *dst, const float *activation,
+                                    const __fp16 *weight, int m, int k, int n, int act_stride, int weight_stride,
+                                    int dst_stride, int n_group, size_t act_gstride, size_t dst_gstride) {
+    const size_t vtcm_budget  = ctx->vtcm_size;
+    const size_t vec_dot_size = k * sizeof(__fp16);
+
+    // When the activation has a large stride (e.g. permuted Q tensor with act_stride >> k), HVX vector loads from
+    // strided DDR thrash L2 cache: 2D DMA gathers the strided rows into a contiguous F32 VTCM block first.
+    const bool   use_dma_activation = (act_stride > k);
+    const size_t f32_scratch_per_m  = use_dma_activation ? (size_t) k * sizeof(float) : 0;
+
+    size_t m_chunk_n_rows = 0, n_chunk_n_cols = 0, vtcm_used = 0;
+    if (hmx_compute_chunks(vtcm_budget, /*overhead=*/256 + 9 * HMX_FP16_TILE_SIZE,
+                           /*per_n=*/4 * vec_dot_size,                                  // 2 DMA + 2 tile buffers
+                           /*per_m=*/n_group * vec_dot_size + f32_scratch_per_m,        // A + optional F32 scratch
+                           /*per_mn=*/2 * n_group * sizeof(__fp16),                     // 2 output buffers
+                           hex_align_up(m, HMX_FP16_TILE_N_ROWS), n,
+                           /*m_block_cost=*/(size_t) n,
+                           /*n_block_cost=*/(size_t) m, &m_chunk_n_rows, &n_chunk_n_cols, &vtcm_used) != 0) {
+        FARF(HIGH, "%s: VTCM too small (m=%d k=%d n=%d group=%d budget=%zu)", __func__, m, k, n, n_group, vtcm_budget);
+        return -1;
+    }
+    // at least four chunks, so that the stages overlap
+    n_chunk_n_cols = hex_smin(n_chunk_n_cols, hex_align_up(hmx_ceil_div(n, 4), HMX_FP16_TILE_N_COLS));
+
+    const size_t act_head_size = m_chunk_n_rows * k;  // elements; m_chunk_n_rows is a multiple of 32
+    const size_t out_head_size = m_chunk_n_rows * n_chunk_n_cols;
+    const size_t weight_size   = hex_align_up(n_chunk_n_cols * vec_dot_size, HMX_FP16_TILE_SIZE);
+    const size_t output_size   = hex_align_up(n_group * out_head_size * sizeof(__fp16), HMX_FP16_TILE_SIZE);
+
+    uint8_t *vtcm_ptr        = (uint8_t *) ctx->vtcm_base;
+    void    *vtcm_dma[2]     = { vtcm_seq_alloc(&vtcm_ptr, weight_size), vtcm_seq_alloc(&vtcm_ptr, weight_size) };
+    __fp16  *vtcm_tiles[2]   = { (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, weight_size),
+                                 (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, weight_size) };
+    __fp16  *vtcm_output[2]  = { (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, output_size),
+                                 (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, output_size) };
+    __fp16  *vtcm_activation = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr,
+                                   hex_align_up(n_group * act_head_size * sizeof(__fp16), HMX_FP16_TILE_SIZE));
+    __fp16  *vtcm_scales     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 256);
+    float   *vtcm_f32_act    = use_dma_activation ? (float *) vtcm_seq_alloc(&vtcm_ptr,
+                                   hex_align_up(m_chunk_n_rows * f32_scratch_per_m, HMX_FP16_TILE_SIZE)) : NULL;
+    if ((size_t) (vtcm_ptr - (uint8_t *) ctx->vtcm_base) > vtcm_budget) {
+        FARF(ERROR, "%s: vtcm overflow: used=%zu limit=%zu", __func__, (size_t) (vtcm_ptr - (uint8_t *) ctx->vtcm_base),
+             vtcm_budget);
+        return -1;
+    }
+
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));  // scale: 1.0, bias: 0.0 in FP16
+
+    FARF(HIGH, "%s: m=%d k=%d n=%d group=%d mc=%zu nc=%zu vtcm=%zu/%zu", __func__, m, k, n, n_group, m_chunk_n_rows,
+         n_chunk_n_cols, (size_t) (vtcm_ptr - (uint8_t *) ctx->vtcm_base), vtcm_budget);
+
+    const int     n_chunk_cnt = hmx_ceil_div(n, n_chunk_n_cols);
+    hmx_f16_job_t jobs[2];
+
+    for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
+        const size_t n_rows = hex_smin(m - mr, m_chunk_n_rows);
+
+        // A_0, A_1 (after the activation DMA, which shares the queue)
+        if (!use_dma_activation) {
+            for (int j = 0; j < 2 && j < n_chunk_cnt; ++j) {
+                hmx_f16_weight_dma_push(ctx, vtcm_dma[j], weight, weight_stride, k, n, n_chunk_n_cols, j);
+            }
+        }
+        for (int g = 0; g < n_group; ++g) {
+            const float *activation_chunk = activation + g * act_gstride + mr * act_stride;
+            if (use_dma_activation) {
+                const size_t row_bytes = (size_t) k * sizeof(float);
+                dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_f32_act, activation_chunk), row_bytes,
+                               (size_t) act_stride * sizeof(float), row_bytes, n_rows);
+                dma_queue_pop(ctx->dma[0]);
+                transfer_activation_chunk_threaded(ctx, vtcm_activation + g * act_head_size, vtcm_f32_act, n_rows, k, k);
+            } else {
+                transfer_activation_chunk_threaded(ctx, vtcm_activation + g * act_head_size, activation_chunk, n_rows,
+                                                   k, act_stride);
+            }
+        }
+        if (use_dma_activation) {
+            for (int j = 0; j < 2 && j < n_chunk_cnt; ++j) {
+                hmx_f16_weight_dma_push(ctx, vtcm_dma[j], weight, weight_stride, k, n, n_chunk_n_cols, j);
+            }
+        }
+
+        // B_0, submit C_0, B_1 (overlaps C_0)
+        for (int j = 0; j < 2 && j < n_chunk_cnt; ++j) {
+            hmx_f16_weight_chunk(ctx, vtcm_tiles[j], vtcm_dma, weight, weight_stride, k, n, n_chunk_n_cols, j);
+            if (j == 0) {
+                jobs[0] = (hmx_f16_job_t) { vtcm_output[0], vtcm_activation, vtcm_tiles[0], vtcm_scales,
+                                            hmx_ceil_div(n_rows, HMX_FP16_TILE_N_ROWS),
+                                            hmx_ceil_div(hex_smin(n, n_chunk_n_cols), HMX_FP16_TILE_N_COLS), k / 32,
+                                            n_group, act_head_size, out_head_size };
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_f16_job_fn, &jobs[0]));
+            }
+        }
+
+        // wait C_i, submit C_(i+1), D_i and B_(i+2) (overlap C_(i+1))
+        for (int i = 0; i < n_chunk_cnt; ++i) {
+            const int nc = i * n_chunk_n_cols;
+
+            hmx_queue_pop(ctx->hmx_queue);
+
+            if (i + 1 < n_chunk_cnt) {
+                jobs[(i + 1) % 2] = jobs[i % 2];
+                jobs[(i + 1) % 2].output      = vtcm_output[(i + 1) % 2];
+                jobs[(i + 1) % 2].weight      = vtcm_tiles[(i + 1) % 2];
+                jobs[(i + 1) % 2].n_col_tiles = hmx_ceil_div(hex_smin(n - nc - n_chunk_n_cols, n_chunk_n_cols),
+                                                             HMX_FP16_TILE_N_COLS);
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_f16_job_fn, &jobs[(i + 1) % 2]));
+            }
+
+            transfer_output_chunk_threaded(ctx, dst + mr * dst_stride + nc, vtcm_output[i % 2], n_rows,
+                                           hex_smin(n - nc, n_chunk_n_cols), dst_stride, n_group, out_head_size,
+                                           dst_gstride);
+
+            if (i + 2 < n_chunk_cnt) {
+                hmx_f16_weight_chunk(ctx, vtcm_tiles[i % 2], vtcm_dma, weight, weight_stride, k, n, n_chunk_n_cols,
+                                     i + 2);
+            }
+        }
+    }
+
+    hmx_queue_suspend(ctx->hmx_queue);
+
+    return 0;
+}
+
 static inline int hmx_matmul_batch_r2(const hmx_matmul_f16_f32_batched_params_t *params) {
     return params->ne02 > 0 ? params->ne12 / params->ne02 : 1;
 }
@@ -1409,199 +1608,22 @@ int hmx_matmul_f16_f32_batched(struct htp_context *ctx, const hmx_matmul_f16_f32
         return hmx_matmul_f16_f32_batched_legacy(ctx, params);
     }
 
-    // Grouped path: reuse interleaved weight across all q_heads sharing a
-    // kv_head.  Each q_head gets its own activation buffer in VTCM (so
-    // activation is loaded once per m_chunk and reused across all n_chunks),
-    // and each q_head is computed individually to avoid tile-major packing
-    // issues.  m_chunk_n_rows is always a multiple of 32 (from
-    // hmx_compute_chunks), so per-head tile arrays don't overlap.
-    const size_t vtcm_budget  = ctx->vtcm_size;
-    const size_t vec_dot_size = params->k * sizeof(__fp16);
-
-    // When the activation has a large stride (e.g. permuted Q tensor with
-    // act_stride >> k), HVX vector loads from strided DDR thrash L2 cache.
-    // Allocate an F32 scratch buffer in VTCM and use 2D DMA to gather
-    // strided rows into a contiguous block before the F32->F16 conversion.
-    const bool use_dma_activation = (params->act_stride > params->k);
-    const size_t f32_scratch_per_m = use_dma_activation ? (size_t) params->k * sizeof(float) : 0;
-
-    size_t m_chunk_n_rows = 0, n_chunk_n_cols = 0, vtcm_used = 0;
-    // FP16 weight: interleave and activation load have similar per-element cost.
-    if (hmx_compute_chunks(vtcm_budget, /*overhead=*/256,
-                           /*per_n=*/3 * vec_dot_size,
-                           /*per_m=*/group_size * vec_dot_size + f32_scratch_per_m,
-                           /*per_mn=*/sizeof(__fp16),
-                           hex_align_up(params->m, HMX_FP16_TILE_N_ROWS), params->n,
-                           /*m_block_cost=*/(size_t) params->n,
-                           /*n_block_cost=*/(size_t) params->m, &m_chunk_n_rows, &n_chunk_n_cols, &vtcm_used) != 0) {
-        FARF(HIGH, "%s: grouped path does not fit VTCM, falling back to legacy batched loop", __func__);
-        return hmx_matmul_f16_f32_batched_legacy(ctx, params);
-    }
-
-    const size_t act_head_stride      = m_chunk_n_rows * (size_t) params->k;  // fp16 elements between heads
-    const size_t weight_area_size     = hex_align_up(n_chunk_n_cols * vec_dot_size, HMX_FP16_TILE_SIZE);
-    const size_t activation_area_size = hex_align_up(group_size * m_chunk_n_rows * vec_dot_size, HMX_FP16_TILE_SIZE);
-    const size_t output_area_size     = hex_align_up(m_chunk_n_rows * n_chunk_n_cols * sizeof(__fp16), HMX_FP16_TILE_SIZE);
-    const size_t scratch_area_size    = hex_align_up(n_chunk_n_cols * vec_dot_size, HMX_FP16_TILE_SIZE);
-    const size_t f32_scratch_size     = use_dma_activation
-        ? hex_align_up(m_chunk_n_rows * (size_t) params->k * sizeof(float), HMX_FP16_TILE_SIZE) : 0;
-
-    uint8_t *vtcm_ptr        = (uint8_t *) ctx->vtcm_base;
-    __fp16  *vtcm_weight     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, weight_area_size);
-    __fp16  *vtcm_activation = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, activation_area_size);
-    __fp16  *vtcm_output     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, output_area_size);
-    void    *vtcm_scratch0   = vtcm_seq_alloc(&vtcm_ptr, scratch_area_size);
-    void    *vtcm_scratch1   = vtcm_seq_alloc(&vtcm_ptr, scratch_area_size);
-    __fp16  *vtcm_scales     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 256);
-    float   *vtcm_f32_act    = use_dma_activation ? (float *) vtcm_seq_alloc(&vtcm_ptr, f32_scratch_size) : NULL;
-
-    if ((size_t) (vtcm_ptr - (uint8_t *) ctx->vtcm_base) > vtcm_budget) {
-        FARF(HIGH, "%s: grouped layout overflowed VTCM, falling back to legacy batched loop", __func__);
-        return hmx_matmul_f16_f32_batched_legacy(ctx, params);
-    }
-
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));  // scale: 1.0, bias: 0.0 in FP16
-
-    FARF(HIGH, "%s: grouped path m=%d k=%d n=%d group=%d streams=%d mc=%zu nc=%zu vtcm=%zu/%zu",
-            __func__, params->m, params->k, params->n, group_size, params->ne13,
-            m_chunk_n_rows, n_chunk_n_cols,
-            (size_t) (vtcm_ptr - (uint8_t *) ctx->vtcm_base), vtcm_budget);
-
-    TIMER_DEFINE(activation_load);
-    TIMER_DEFINE(weight_load);
-    TIMER_DEFINE(hmx_core);
-    TIMER_DEFINE(output_store);
-    TIMER_DEFINE(total);
-
-    TIMER_START(total);
-
-    const size_t fp16_row_bytes   = (size_t) params->k * sizeof(__fp16);
-    const size_t weight_row_bytes = (size_t) params->weight_stride * sizeof(__fp16);
-
-    HAP_compute_res_hmx_lock(ctx->vtcm_rctx);
-
+    // Grouped path: the q_heads sharing a kv_head (or the batch elements sharing one weight matrix) are one group
+    // of hmx_matmul_f16_f32_group, which loads and interleaves the weights once for all of them
     for (int b3 = 0; b3 < params->ne13; ++b3) {
         for (int b2_base = 0; b2_base < params->ne12; b2_base += group_size) {
-            const __fp16 *weight_group = hmx_matmul_weight_batch_ptr(params, b2_base, b3);
-
-            for (size_t mr = 0; mr < (size_t) params->m; mr += m_chunk_n_rows) {
-                const size_t n_rows = hex_smin((size_t) params->m - mr, m_chunk_n_rows);
-                const size_t n_row_tiles = hmx_ceil_div((int) n_rows, HMX_FP16_TILE_N_ROWS);
-
-                // Pre-load activations for all heads in the group (once per m_chunk).
-                // When the source is strided (permuted Q), use 2D DMA to gather
-                // contiguous rows into a VTCM scratch buffer first, then HVX
-                // converts from the contiguous VTCM buffer.  This avoids L2 cache
-                // thrashing from HVX loads at large strides.
-                TIMER_START(activation_load);
-                for (int g = 0; g < group_size; ++g) {
-                    const float *activation_chunk = hmx_matmul_activation_batch_ptr(params, b2_base + g, b3) + mr * params->act_stride;
-                    __fp16 *vtcm_act_g = vtcm_activation + (size_t) g * act_head_stride;
-                    if (use_dma_activation) {
-                        const size_t row_bytes    = (size_t) params->k * sizeof(float);
-                        const size_t stride_bytes = (size_t) params->act_stride * sizeof(float);
-                        dma_queue_push(ctx->dma[0],
-                                          dma_make_ptr(vtcm_f32_act, activation_chunk),
-                                          row_bytes, stride_bytes, row_bytes, n_rows);
-                        dma_queue_pop(ctx->dma[0]);
-                        transfer_activation_chunk_threaded(ctx, vtcm_act_g,
-                                                              vtcm_f32_act, (int) n_rows,
-                                                              params->k, params->k);
-                    } else {
-                        transfer_activation_chunk_threaded(ctx, vtcm_act_g,
-                                                              activation_chunk, (int) n_rows,
-                                                              params->k, params->act_stride);
-                    }
-                }
-                TIMER_STOP(activation_load);
-
-                void *buf_curr = vtcm_scratch0;
-                void *buf_next = vtcm_scratch1;
-
-                {
-                    const size_t n_cols_first = hex_smin((size_t) params->n, n_chunk_n_cols);
-                    dma_queue_push(ctx->dma[0], dma_make_ptr(buf_curr, weight_group),
-                                      fp16_row_bytes, weight_row_bytes, fp16_row_bytes, n_cols_first);
-                }
-
-                for (size_t nc = 0; nc < (size_t) params->n; nc += n_chunk_n_cols) {
-                    const size_t n_cols = hex_smin((size_t) params->n - nc, n_chunk_n_cols);
-                    const size_t n_col_tiles = hmx_ceil_div((int) n_cols, HMX_FP16_TILE_N_COLS);
-
-                    TIMER_START(weight_load);
-                    {
-                        dma_queue_pop(ctx->dma[0]);
-
-                        const size_t nc_next = nc + n_chunk_n_cols;
-                        if (nc_next < (size_t) params->n) {
-                            const size_t n_cols_next = hex_smin((size_t) params->n - nc_next, n_chunk_n_cols);
-                            const __fp16 *next_weight_chunk = weight_group + nc_next * params->weight_stride;
-
-                            dma_queue_push(ctx->dma[0], dma_make_ptr(buf_next, next_weight_chunk),
-                                              fp16_row_bytes, weight_row_bytes, fp16_row_bytes, n_cols_next);
-                        }
-
-                        hmx_interleave_rows_to_tiles(vtcm_weight, (const __fp16 *) buf_curr, n_cols, params->k, params->k,
-                                                 0, n_cols);
-                        hex_swap_ptr(&buf_curr, &buf_next);
-                    }
-                    TIMER_STOP(weight_load);
-
-                    // Reuse the interleaved weight for every q_head in this GQA group
-                    for (int g = 0; g < group_size; ++g) {
-                        TIMER_START(hmx_core);
-                        {
-                            const __fp16 * vtcm_act_g = vtcm_activation + (size_t) g * act_head_stride;
-                            core_dot_chunk_fp16(vtcm_output, vtcm_act_g, vtcm_weight, vtcm_scales, n_row_tiles, n_col_tiles,
-                                                params->k / 32);
-                        }
-                        TIMER_STOP(hmx_core);
-
-                        TIMER_START(output_store);
-                        {
-                            float *output = hmx_matmul_dst_batch_ptr(params, b2_base + g, b3) + mr * params->dst_stride + nc;
-                            transfer_output_chunk_threaded(ctx, output, vtcm_output, (int) n_rows, (int) n_cols, params->dst_stride);
-                        }
-                        TIMER_STOP(output_store);
-                    }
-                }
+            if (hmx_matmul_f16_f32_group(ctx, hmx_matmul_dst_batch_ptr(params, b2_base, b3),
+                                         hmx_matmul_activation_batch_ptr(params, b2_base, b3),
+                                         hmx_matmul_weight_batch_ptr(params, b2_base, b3), params->m, params->k,
+                                         params->n, params->act_stride, params->weight_stride, params->dst_stride,
+                                         group_size, params->src1_nb2 / sizeof(float),
+                                         params->dst_nb2 / sizeof(float)) != 0) {
+                FARF(HIGH, "%s: grouped path does not fit VTCM, falling back to legacy batched loop", __func__);
+                return hmx_matmul_f16_f32_batched_legacy(ctx, params);
             }
         }
     }
-
-    HAP_compute_res_hmx_unlock(ctx->vtcm_rctx);
-
-    TIMER_STOP(total);
-
-#if defined(ENABLE_PROFILE_TIMERS)
-    FARF(HIGH, "%s: %lld us, m=%d k=%d n=%d group=%d", __func__, TIMER_US(total),
-         params->m, params->k, params->n, group_size);
-    FARF(HIGH, "  activation_load: %lld us, weight_load: %lld us, hmx_core: %lld us, output_store: %lld us",
-         TIMER_US(activation_load), TIMER_US(weight_load), TIMER_US(hmx_core), TIMER_US(output_store));
-#endif
-
-  return 0;
-}
-
-//
-
-typedef struct {
-    __fp16 *       dst;
-    const __fp16 * src;
-    int            n_cols;
-    int            k;
-} hmx_interleave_rows_args_t;
-
-// hmx_interleave_rows_to_tiles over all threads, an even number of rows each
-static void hmx_interleave_rows_worker_fn(unsigned int n, unsigned int i, void *data) {
-    const hmx_interleave_rows_args_t *args = (const hmx_interleave_rows_args_t *) data;
-
-    const int rows_per_t = hex_align_up(hmx_ceil_div(args->n_cols, n), 2);
-    const int start      = i * rows_per_t;
-    const int end        = hex_smin(start + rows_per_t, args->n_cols);
-    if (start < end) {
-        hmx_interleave_rows_to_tiles(args->dst, args->src, args->n_cols, args->k, args->k, start, end);
-    }
+    return 0;
 }
 
 int hmx_matmul_f16_f32(struct htp_context *ctx, float *restrict dst, const float *restrict activation,
@@ -1615,162 +1637,5 @@ int hmx_matmul_f16_f32(struct htp_context *ctx, float *restrict dst, const float
       return -1;
     }
 
-    // --- Dynamic VTCM layout ---
-    const size_t vtcm_budget  = ctx->vtcm_size;
-    const size_t vec_dot_size = k * sizeof(__fp16);
-
-    // DMA-based activation gather for strided tensors (see batched path comment).
-    const bool use_dma_activation = (act_stride > k);
-    const size_t f32_scratch_per_m = use_dma_activation ? (size_t) k * sizeof(float) : 0;
-
-    size_t m_chunk_n_rows = 0, n_chunk_n_cols = 0, vtcm_used = 0;
-    // FP16 weight: interleave and activation load have similar per-element cost.
-    if (hmx_compute_chunks(vtcm_budget,
-                           /*overhead=*/256,
-                           /*per_n=*/3 * vec_dot_size,                  // W + S0 + S1
-                           /*per_m=*/vec_dot_size + f32_scratch_per_m,  // A + optional F32 scratch
-                           /*per_mn=*/sizeof(__fp16),                   // O
-                           hex_align_up(m, HMX_FP16_TILE_N_ROWS), n,
-                           /*m_block_cost=*/(size_t) n,
-                           /*n_block_cost=*/(size_t) m, &m_chunk_n_rows, &n_chunk_n_cols, &vtcm_used) != 0) {
-        FARF(HIGH, "%s: VTCM too small (m=%d k=%d n=%d budget=%zu)", __func__, m, k, n, vtcm_budget);
-        return -1;
-    }
-
-    const size_t weight_area_size     = hex_align_up(n_chunk_n_cols * vec_dot_size, HMX_FP16_TILE_SIZE);
-    const size_t activation_area_size = hex_align_up(m_chunk_n_rows * vec_dot_size, HMX_FP16_TILE_SIZE);
-    const size_t output_area_size     = hex_align_up(m_chunk_n_rows * n_chunk_n_cols * sizeof(__fp16), HMX_FP16_TILE_SIZE);
-    const size_t scratch_area_size    = hex_align_up(n_chunk_n_cols * vec_dot_size, HMX_FP16_TILE_SIZE);
-    const size_t f32_scratch_size     = use_dma_activation
-        ? hex_align_up(m_chunk_n_rows * (size_t) k * sizeof(float), HMX_FP16_TILE_SIZE) : 0;
-
-    // VTCM layout: weight | activation | output | scratch0 | scratch1 | scales | [f32_scratch]
-    uint8_t *vtcm_ptr        = (uint8_t *) ctx->vtcm_base;
-    __fp16  *vtcm_weight     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, weight_area_size);
-    __fp16  *vtcm_activation = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, activation_area_size);
-    __fp16  *vtcm_output     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, output_area_size);
-    void    *vtcm_scratch0   = vtcm_seq_alloc(&vtcm_ptr, scratch_area_size);
-    void    *vtcm_scratch1   = vtcm_seq_alloc(&vtcm_ptr, scratch_area_size);
-    __fp16  *vtcm_scales     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 256);
-    float   *vtcm_f32_act    = use_dma_activation ? (float *) vtcm_seq_alloc(&vtcm_ptr, f32_scratch_size) : NULL;
-    if ((size_t)(vtcm_ptr - (uint8_t *)ctx->vtcm_base) > vtcm_budget) {
-        FARF(ERROR, "%s: vtcm overflow: used=%zu limit=%zu", __func__,
-             (size_t)(vtcm_ptr - (uint8_t *)ctx->vtcm_base), vtcm_budget);
-        return -1;
-    }
-
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));  // scale: 1.0, bias: 0.0 in FP16
-
-    FARF(HIGH, "%s: m=%d k=%d n=%d mc=%zu nc=%zu vtcm=%zu/%zu",
-         __func__, m, k, n, m_chunk_n_rows, n_chunk_n_cols,
-         (size_t)(vtcm_ptr - (uint8_t *)ctx->vtcm_base), vtcm_budget);
-
-    TIMER_DEFINE(activation_load);
-    TIMER_DEFINE(weight_load);
-    TIMER_DEFINE(hmx_core);
-    TIMER_DEFINE(output_store);
-
-    TIMER_DEFINE(total);
-    TIMER_START(total);
-
-    HAP_compute_res_hmx_lock(ctx->vtcm_rctx);
-
-    for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
-        // transfer activation matrix chunk into VTCM
-        const size_t n_rows = hex_smin(m - mr, m_chunk_n_rows);
-        const size_t n_row_tiles = hmx_ceil_div(n_rows, HMX_FP16_TILE_N_ROWS);
-
-        TIMER_START(activation_load);
-        {
-            const float *activation_chunk = activation + mr * act_stride;
-            if (use_dma_activation) {
-                const size_t row_bytes    = (size_t) k * sizeof(float);
-                const size_t stride_bytes = (size_t) act_stride * sizeof(float);
-                dma_queue_push(ctx->dma[0],
-                                  dma_make_ptr(vtcm_f32_act, activation_chunk),
-                                  row_bytes, stride_bytes, row_bytes, n_rows);
-                dma_queue_pop(ctx->dma[0]);
-                transfer_activation_chunk_threaded(ctx, vtcm_activation,
-                                                      vtcm_f32_act, n_rows, k, k);
-            } else {
-                transfer_activation_chunk_threaded(ctx, vtcm_activation,
-                                                    activation_chunk, n_rows, k, act_stride);
-            }
-        }
-        TIMER_STOP(activation_load);
-
-        const size_t fp16_row_bytes    = (size_t) k * sizeof(__fp16);
-        const size_t weight_row_bytes  = (size_t) weight_stride * sizeof(__fp16);
-
-        void *buf_curr = vtcm_scratch0;
-        void *buf_next = vtcm_scratch1;
-
-        // issue async DMA for the first weight chunk
-        // NOTE: use 2D DMA (n_cols rows x fp16_row_bytes) to avoid 16-bit roiwidth overflow.
-        // The source rows can be strided (e.g. KV-cache K after ggml_permute).
-        {
-            const size_t n_cols_first = hex_smin(n, n_chunk_n_cols);
-
-            dma_queue_push(ctx->dma[0], dma_make_ptr(buf_curr, permuted_weight),
-                              fp16_row_bytes, weight_row_bytes, fp16_row_bytes, n_cols_first);
-        }
-
-        for (size_t nc = 0; nc < n; nc += n_chunk_n_cols) {
-            const size_t n_cols = hex_smin(n - nc, n_chunk_n_cols);
-            const size_t n_col_tiles = hmx_ceil_div(n_cols, HMX_FP16_TILE_N_COLS);
-
-            TIMER_START(weight_load);
-            {
-                dma_queue_pop(ctx->dma[0]);  // wait until current weight chunk is ready
-
-                // issue async DMA for the next weight chunk (double buffering)
-                const size_t nc_next = nc + n_chunk_n_cols;
-                if (nc_next < n) {
-                    const size_t n_cols_next       = hex_smin(n - nc_next, n_chunk_n_cols);
-                    const __fp16 *next_weight_chunk = permuted_weight + nc_next * weight_stride;
-
-                    dma_queue_push(ctx->dma[0], dma_make_ptr(buf_next, next_weight_chunk),
-                                      fp16_row_bytes, weight_row_bytes, fp16_row_bytes, n_cols_next);
-                }
-
-                // interleave row-major fp16 from scratch into tile-major in vtcm_weight
-                hmx_interleave_rows_args_t iargs = { vtcm_weight, (const __fp16 *) buf_curr, (int) n_cols, k };
-                worker_pool_run_func(ctx->worker_pool, hmx_interleave_rows_worker_fn, &iargs, ctx->n_threads);
-
-                hex_swap_ptr(&buf_curr, &buf_next);
-            }
-            TIMER_STOP(weight_load);
-
-            TIMER_START(hmx_core);
-            {
-                core_dot_chunk_fp16(vtcm_output, vtcm_activation, vtcm_weight, vtcm_scales, n_row_tiles, n_col_tiles, k / 32);
-            }
-            TIMER_STOP(hmx_core);
-
-            TIMER_START(output_store);
-            {
-                float *output = dst + (mr * n + nc);
-                transfer_output_chunk_threaded(ctx, output, vtcm_output, n_rows, n_cols, n);
-            }
-            TIMER_STOP(output_store);
-        }
-
-    }
-
-    HAP_compute_res_hmx_unlock(ctx->vtcm_rctx);
-
-    TIMER_STOP(total);
-
-#if defined(ENABLE_PROFILE_TIMERS)
-    FARF(HIGH, "%s: %lld us, m=%d k=%d n=%d", __func__, TIMER_US(total), m, k, n);
-    FARF(HIGH, "  activation_load: %lld us, weight_load: %lld us, hmx_core: %lld us, output_store: %lld us",
-         TIMER_US(activation_load), TIMER_US(weight_load), TIMER_US(hmx_core), TIMER_US(output_store));
-    {
-        size_t weight_size = (size_t)k * n * sizeof(__fp16);
-        float  bandwidth   = 1e-3f * weight_size / (float)TIMER_US(weight_load);
-        FARF(HIGH, "  weight load bandwidth: %.2f GB/s", bandwidth);
-    }
-#endif
-
-    return 0;
+    return hmx_matmul_f16_f32_group(ctx, dst, activation, permuted_weight, m, k, n, act_stride, weight_stride, n, 1, 0, 0);
 }
