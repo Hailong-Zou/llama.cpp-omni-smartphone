@@ -53,10 +53,18 @@ static void worker_pool_main(void * context) {
         // New job
         prev_seqn = seqn;
 
+        // Take a job index of the round this worker saw (see worker_pool_run_jobs)
         unsigned int n = atomic_load(&pool->n_jobs);
-        unsigned int i = atomic_fetch_add(&pool->next_job, 1);
+        unsigned int v = atomic_load(&pool->next_job);
+        unsigned int i = n;
+        while ((v >> 8) == (seqn & 0xffffff) && (v & 0xff) < n) {
+            if (atomic_compare_exchange_weak(&pool->next_job, &v, v + 1)) {
+                i = v & 0xff;
+                break;
+            }
+        }
         if (i >= n) {
-            // Spurious wakeup
+            // Spurious wakeup, or the round is over
             continue;
         }
 
@@ -201,12 +209,16 @@ AEEResult worker_pool_run_jobs(worker_pool_context_t context, worker_pool_job_t 
     memcpy(me->job, job, sizeof(worker_pool_job_t) * n);
 
     if (n > 1) {
-        atomic_store(&me->next_job, 1);
+        // A worker that woke for an earlier round must not take a job of this one: it would run it before n_pending
+        // is set (its decrement is lost and this thread waits forever). next_job holds the round (the low 24 bits of
+        // its seqn) above the job index. It is switched to this round first: such a worker then finds no index.
+        const unsigned int seqn = atomic_load(&me->seqn) + 1;
+        atomic_store(&me->next_job, (seqn << 8) | 1);
         atomic_store(&me->n_jobs, n);
         atomic_store(&me->n_pending, n - 1);
 
         // wake up workers
-        atomic_fetch_add(&me->seqn, 1);
+        atomic_store(&me->seqn, seqn);
         qurt_futex_wake(&me->seqn, n - 1);
     }
 
