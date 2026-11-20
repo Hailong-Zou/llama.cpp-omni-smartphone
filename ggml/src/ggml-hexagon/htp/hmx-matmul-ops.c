@@ -433,6 +433,34 @@ typedef struct {
 // Output: vtcm_dst in tile-major FP16 layout, the weight rows as HMX activation rows (row pairs interleaved per k):
 // HMX computes W x A^T, so no transpose of the weights is needed.
 
+// batch-4 step: 4 k tiles of 32 rows, the row pairs interleaved per k; restrict lets the compiler overlap the
+// loads of a row pair with the tile stores of the previous one
+#define DEFINE_DEQUANTIZE_Q4_X4_ROWS(helper_prefix)                                                            \
+static inline void dequantize_x4x2_##helper_prefix##_x4_rows(                                                  \
+        const uint8_t *restrict src, size_t row_stride, unsigned packed_off, unsigned scale_off, bool upper,   \
+        const HVX_Vector vlut_cvt, HVX_Vector *restrict t0, HVX_Vector *restrict t1, HVX_Vector *restrict t2,  \
+        HVX_Vector *restrict t3) {                                                                             \
+    for (int r = 0; r < HMX_FP16_TILE_N_ROWS / 2; ++r) {                                                       \
+        const uint8_t *r0 = src + 2 * r * row_stride;                                                          \
+        const uint8_t *r1 = r0 + row_stride;                                                                   \
+                                                                                                               \
+        HVX_Vector_x2 dv0 = dequantize_x4x2_##helper_prefix##_x4groups_hvx(                                    \
+            r0 + packed_off, upper, (const __fp16 *)(r0 + scale_off), vlut_cvt);                               \
+        HVX_Vector_x2 dv1 = dequantize_x4x2_##helper_prefix##_x4groups_hvx(                                    \
+            r1 + packed_off, upper, (const __fp16 *)(r1 + scale_off), vlut_cvt);                               \
+        HVX_VectorPair p0 = Q6_W_vshuff_VVR(dv1.v[0], dv0.v[0], -2);                                           \
+        HVX_VectorPair p1 = Q6_W_vshuff_VVR(dv1.v[1], dv0.v[1], -2);                                           \
+        t0[r] = Q6_V_lo_W(p0);                                                                                 \
+        t1[r] = Q6_V_hi_W(p0);                                                                                 \
+        t2[r] = Q6_V_lo_W(p1);                                                                                 \
+        t3[r] = Q6_V_hi_W(p1);                                                                                 \
+    }                                                                                                          \
+}
+
+DEFINE_DEQUANTIZE_Q4_X4_ROWS(q4_0)
+DEFINE_DEQUANTIZE_Q4_X4_ROWS(q4_1)
+DEFINE_DEQUANTIZE_Q4_X4_ROWS(iq4_nl)
+
 #define DEFINE_DEQUANTIZE_Q4_TASK(suffix, lut_name, helper_prefix, dblk_size, scale_step)                      \
 static void dequantize_x4x2_weight_to_fp16_tiles_task_##suffix(                                                \
         const x4x2_dequantize_state_t *state,                                                                  \
@@ -456,28 +484,10 @@ static void dequantize_x4x2_weight_to_fp16_tiles_task_##suffix(                 
             unsigned packed_off   = blk_idx * (QK_Q4_0x4x2 / 2);                                               \
             unsigned scale_off    = qrow_size + blk_idx * (dblk_size) + sub_blk_base * (scale_step);           \
                                                                                                                \
-            __fp16 *tile_bases[4];                                                                             \
-            for (unsigned g = 0; g < 4; g++) {                                                                 \
-                tile_bases[g] = state->dst + (t + g) * HMX_FP16_TILE_N_ELMS;                                   \
-            }                                                                                                  \
-                                                                                                               \
-            unsigned row_offset = ct * HMX_FP16_TILE_N_COLS * state->row_stride;                               \
-                                                                                                               \
-            for (int r = 0; r < HMX_FP16_TILE_N_ROWS; r += 2) {                                                \
-                const uint8_t *r0 = state->src + row_offset; row_offset += state->row_stride;                  \
-                const uint8_t *r1 = state->src + row_offset; row_offset += state->row_stride;                  \
-                                                                                                               \
-                HVX_Vector_x2 dv0 = dequantize_x4x2_##helper_prefix##_x4groups_hvx(                            \
-                    r0 + packed_off, upper, (const __fp16 *)(r0 + scale_off), vlut_cvt);                       \
-                HVX_Vector_x2 dv1 = dequantize_x4x2_##helper_prefix##_x4groups_hvx(                            \
-                    r1 + packed_off, upper, (const __fp16 *)(r1 + scale_off), vlut_cvt);                       \
-                HVX_VectorPair p0 = Q6_W_vshuff_VVR(dv1.v[0], dv0.v[0], -2);                                   \
-                HVX_VectorPair p1 = Q6_W_vshuff_VVR(dv1.v[1], dv0.v[1], -2);                                   \
-                ((HVX_Vector *) tile_bases[0])[r / 2] = Q6_V_lo_W(p0);                                         \
-                ((HVX_Vector *) tile_bases[1])[r / 2] = Q6_V_hi_W(p0);                                         \
-                ((HVX_Vector *) tile_bases[2])[r / 2] = Q6_V_lo_W(p1);                                         \
-                ((HVX_Vector *) tile_bases[3])[r / 2] = Q6_V_hi_W(p1);                                         \
-            }                                                                                                  \
+            HVX_Vector *tile_base = (HVX_Vector *) (state->dst + t * HMX_FP16_TILE_N_ELMS);                    \
+            dequantize_x4x2_##helper_prefix##_x4_rows(                                                         \
+                state->src + ct * HMX_FP16_TILE_N_COLS * state->row_stride, state->row_stride, packed_off,     \
+                scale_off, upper, vlut_cvt, tile_base, tile_base + 16, tile_base + 32, tile_base + 48);        \
                                                                                                                \
             t += 4; kt += 4;                                                                                   \
             continue;                                                                                          \
