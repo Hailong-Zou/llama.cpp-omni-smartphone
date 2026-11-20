@@ -295,6 +295,9 @@ static void binary_job_vector_same_shape(unsigned int nth, unsigned int ith, voi
     uint32_t ir_prefetch = start_row;
     int spad_idx = 0;
 
+    // a block stays within one (i02, i03) plane: with src1 broadcast along dim 1 all its rows use one src1 row
+    const bool s1_bcast = (ne11 == 1);
+
     for (int k = 0; k < 2 && ir_prefetch < end_row; k++) {
         uint32_t current_block_size = calc_block_size(bctx, ir_prefetch, end_row, ne01, ne02);
         uint32_t i03, i02, i01, rem;
@@ -317,7 +320,7 @@ static void binary_job_vector_same_shape(unsigned int nth, unsigned int ith, voi
 
         dma_queue_push(q, dma_make_ptr(dst_curr, d_spad), nb1, bctx->dst_row_size_aligned, row_size_bytes, 0);
         dma_queue_push(q, dma_make_ptr(s0_spad, src0_curr), bctx->src0_row_size_aligned, nb01, row_size_bytes, current_block_size);
-        dma_queue_push(q, dma_make_ptr(s1_spad, src1_curr), bctx->src1_row_size_aligned, nb11, row_size_bytes, current_block_size);
+        dma_queue_push(q, dma_make_ptr(s1_spad, src1_curr), bctx->src1_row_size_aligned, nb11, row_size_bytes, s1_bcast ? 1 : current_block_size);
         ir_prefetch += current_block_size;
         spad_idx ^= 1;
     }
@@ -330,7 +333,7 @@ static void binary_job_vector_same_shape(unsigned int nth, unsigned int ith, voi
 
         for (uint32_t r = 0; r < current_block_size; r++) {
             uint8_t * r_src0 = s0_spad + r * bctx->src0_row_size_aligned;
-            uint8_t * r_src1 = s1_spad + r * bctx->src1_row_size_aligned;
+            uint8_t * r_src1 = s1_spad + (s1_bcast ? 0 : r * bctx->src1_row_size_aligned);
             uint8_t * r_dst  = d_spad  + r * bctx->dst_row_size_aligned;
             COMPUTE_VECTOR_OP_AAA(r_dst, r_src0, r_src1, src0_type, ne00);
         }
@@ -359,7 +362,7 @@ static void binary_job_vector_same_shape(unsigned int nth, unsigned int ith, voi
              uint8_t * s1_next = (uint8_t *)src1->data + p13 * nb13 + p12 * nb12 + p11 * nb11;
 
              dma_queue_push(q, dma_make_ptr(s0_spad, s0_next), bctx->src0_row_size_aligned, nb01, row_size_bytes, next_block_size);
-             dma_queue_push(q, dma_make_ptr(s1_spad, s1_next), bctx->src1_row_size_aligned, nb11, row_size_bytes, next_block_size);
+             dma_queue_push(q, dma_make_ptr(s1_spad, s1_next), bctx->src1_row_size_aligned, nb11, row_size_bytes, s1_bcast ? 1 : next_block_size);
 
              ir_prefetch += next_block_size;
         }
