@@ -1101,6 +1101,45 @@ static void core_mma_chunk_fp16(__fp16 *restrict c, const __fp16 *restrict a, co
     }
 }
 
+// weight chunk j is loaded and dequantized in two halves (columns [0, h0) and [h0, n_cols) of the chunk)
+static inline void hmx_q_chunk_half(int n, int n_chunk_n_cols, int j, int h, int *c0, int *c1) {
+    const int n_cols = hex_smin(n - j * n_chunk_n_cols, n_chunk_n_cols);
+    const int h0     = hex_align_up(n_cols / 2, HMX_FP16_TILE_N_COLS);
+    *c0 = h ? h0 : 0;
+    *c1 = h ? n_cols : h0;
+}
+
+static void hmx_q_chunk_half_dma_push(struct htp_context *ctx, uint8_t *vtcm_qweight, const uint8_t *weight,
+                                      size_t row_stride, int n, int n_chunk_n_cols, int j, int h) {
+    int c0, c1;
+    hmx_q_chunk_half(n, n_chunk_n_cols, j, h, &c0, &c1);
+    if (c1 > c0) {
+        dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_qweight + c0 * row_stride, weight + (j * n_chunk_n_cols + c0) * row_stride),
+                       row_stride, row_stride, row_stride, c1 - c0);
+    }
+}
+
+// B_j: wait for and dequantize each half of weight chunk j, then load the same half of chunk j + 1 into the
+// freed rows of the Q buffer, so the weight DMA overlaps the dequantization
+static void hmx_q_dequant_chunk(struct htp_context *ctx, __fp16 *vtcm_dst, uint8_t *vtcm_qweight, const uint8_t *weight,
+                                size_t row_stride, int n, int n_chunk_n_cols, int j, int k, int weight_type,
+                                int n_k_tiles, struct fastdiv_values n_k_tiles_div, worker_callback_t dequant_worker_fn) {
+    const int n_chunk_cnt = hmx_ceil_div(n, n_chunk_n_cols);
+    for (int h = 0; h < 2; ++h) {
+        int c0, c1;
+        hmx_q_chunk_half(n, n_chunk_n_cols, j, h, &c0, &c1);
+        if (c1 == c0) {
+            continue;
+        }
+        dma_queue_pop(ctx->dma[0]);
+        dequantize_x4x2_weight_chunk_to_fp16_tiles(ctx, vtcm_dst + c0 * k, vtcm_qweight + c0 * row_stride, c1 - c0, k,
+                                                   row_stride, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
+        if (j + 1 < n_chunk_cnt) {
+            hmx_q_chunk_half_dma_push(ctx, vtcm_qweight, weight, row_stride, n, n_chunk_n_cols, j + 1, h);
+        }
+    }
+}
+
 int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *restrict activation,
                                      const uint8_t *restrict permuted_weight, int m, int k, int n,
                                      int weight_type) {
@@ -1208,10 +1247,8 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
 
         // prologue: A0
         const size_t n_cols_A0 = hex_smin(n - 0 * n_chunk_n_cols, n_chunk_n_cols);
-        {
-            const uint8_t *qweight_chunk_A0 = permuted_weight;
-            dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_qweight, qweight_chunk_A0), row_stride, row_stride, row_stride, n_cols_A0);
-        }
+        hmx_q_chunk_half_dma_push(ctx, vtcm_qweight, permuted_weight, row_stride, n, n_chunk_n_cols, 0, 0);
+        hmx_q_chunk_half_dma_push(ctx, vtcm_qweight, permuted_weight, row_stride, n, n_chunk_n_cols, 0, 1);
 
         {
             const float *activation_chunk = activation + mr * k;
@@ -1219,18 +1256,10 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
             worker_pool_run_func(ctx->worker_pool, transfer_activation_weight_tiles_worker_fn, &st, ctx->n_threads);
         }
 
-        // prologue: B0, A1, submit C0 (async), B1 (overlaps C0)
+        // prologue: B0 (with A1), submit C0 (async), B1 (with A2, overlaps C0)
         {
-            // B0: wait for DMA, dequant weight chunk 0
-            dma_queue_pop(ctx->dma[0]);
-            dequantize_x4x2_weight_chunk_to_fp16_tiles(ctx, vtcm_weight_bufs[0], vtcm_qweight, n_cols_A0, k, row_stride, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
-
-            // A1: issue DMA for weight chunk 1
-            const size_t n_cols_A1 = hex_smin(n - 1 * n_chunk_n_cols, n_chunk_n_cols);
-            if (1 < n_chunk_cnt) {
-                const uint8_t *qweight_chunk_A1 = permuted_weight + n_chunk_n_cols * row_stride;
-                dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_qweight, qweight_chunk_A1), row_stride, row_stride, row_stride, n_cols_A1);
-            }
+            hmx_q_dequant_chunk(ctx, vtcm_weight_bufs[0], vtcm_qweight, permuted_weight, row_stride, n, n_chunk_n_cols, 0,
+                                k, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
 
             // submit C0 (non-blocking — HMX worker executes in parallel)
             hmx_matmul_job_init(&job_slots[0], (__fp16 *) vtcm_output_bufs[0], (__fp16 *) vtcm_weight_bufs[0],
@@ -1239,10 +1268,10 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
                                 hmx_ceil_div(n_rows, HMX_FP16_TILE_N_ROWS), k / HMX_FP16_TILE_N_ROWS);
             hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job_slots[0]));
 
-            // B1: DMA pop + dequant (runs in parallel with C0 on HMX worker)
+            // B1: (runs in parallel with C0 on HMX worker)
             if (1 < n_chunk_cnt) {
-                dma_queue_pop(ctx->dma[0]);
-                dequantize_x4x2_weight_chunk_to_fp16_tiles(ctx, vtcm_weight_bufs[1], vtcm_qweight, n_cols_A1, k, row_stride, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
+                hmx_q_dequant_chunk(ctx, vtcm_weight_bufs[1], vtcm_qweight, permuted_weight, row_stride, n, n_chunk_n_cols,
+                                    1, k, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
             }
         }
 
@@ -1250,17 +1279,9 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
         for (int i = 0; i < n_chunk_cnt; ++i) {
             const size_t nc    = i * n_chunk_n_cols;
             const size_t nc_p1 = nc + 1 * n_chunk_n_cols;
-            const size_t nc_p2 = nc + 2 * n_chunk_n_cols;
 
             const size_t n_cols    = hex_smin(n - nc, n_chunk_n_cols);
             const size_t n_cols_p1 = hex_smin(n - nc_p1, n_chunk_n_cols);
-            const size_t n_cols_p2 = hex_smin(n - nc_p2, n_chunk_n_cols);
-
-            // issue A_{i+2}: DMA push (non-blocking)
-            if (i + 2 < n_chunk_cnt) {
-                const uint8_t *qweight_chunk_p2 = permuted_weight + nc_p2 * row_stride;
-                dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_qweight, qweight_chunk_p2), row_stride, row_stride, row_stride, n_cols_p2);
-            }
 
             // wait C_i: block until prologue/previous C completes
             hmx_queue_pop(ctx->hmx_queue);
@@ -1283,10 +1304,10 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
                                              (int) n_rows, (int) n_cols, n };
             worker_pool_run_func(ctx->worker_pool, transfer_output_transposed_worker_fn, &ost, ctx->n_threads);
 
-            // B_{i+2}: DMA pop + dequant (multi-thread HVX, parallel with C_{i+1})
+            // B_{i+2}: (multi-thread HVX, parallel with C_{i+1})
             if (i + 2 < n_chunk_cnt) {
-                dma_queue_pop(ctx->dma[0]);
-                dequantize_x4x2_weight_chunk_to_fp16_tiles(ctx, vtcm_weight_bufs[(i + 2) % 2], vtcm_qweight, n_cols_p2, k, row_stride, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
+                hmx_q_dequant_chunk(ctx, vtcm_weight_bufs[(i + 2) % 2], vtcm_qweight, permuted_weight, row_stride, n,
+                                    n_chunk_n_cols, i + 2, k, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
             }
         }
     }
