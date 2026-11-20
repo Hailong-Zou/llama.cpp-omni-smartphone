@@ -1327,26 +1327,42 @@ static int hmx_matmul_f16_f32_group(struct htp_context *ctx, float *dst, const f
     for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
         const size_t n_rows = hex_smin(m - mr, m_chunk_n_rows);
 
-        // A_0, A_1 (after the activation DMA, which shares the queue)
-        if (!use_dma_activation) {
+        // The F32 rows of all heads go by DMA into the tile buffers, idle until B_0, when they fit there: HVX reads
+        // them from VTCM instead of cold DDR, and A_0, A_1 (pushed after them, the queue is shared) overlap the
+        // conversion. Else HVX reads them from DDR, or strided rows from one head at a time in the F32 scratch.
+        const size_t f32_row_bytes = (size_t) k * sizeof(float);
+        const bool   act_in_tiles  = n_group * n_rows * f32_row_bytes <= 2 * weight_size;
+        if (act_in_tiles) {
+            for (int g = 0; g < n_group; ++g) {
+                dma_queue_push(ctx->dma[0], dma_make_ptr((float *) vtcm_tiles[0] + g * n_rows * k,
+                                                         activation + g * act_gstride + mr * act_stride),
+                               f32_row_bytes, (size_t) act_stride * sizeof(float), f32_row_bytes, n_rows);
+            }
+        }
+        if (act_in_tiles || !use_dma_activation) {
             for (int j = 0; j < 2 && j < n_chunk_cnt; ++j) {
                 hmx_f16_weight_dma_push(ctx, vtcm_dma[j], weight, weight_stride, k, n, n_chunk_n_cols, j);
             }
         }
         for (int g = 0; g < n_group; ++g) {
             const float *activation_chunk = activation + g * act_gstride + mr * act_stride;
-            if (use_dma_activation) {
-                const size_t row_bytes = (size_t) k * sizeof(float);
-                dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_f32_act, activation_chunk), row_bytes,
-                               (size_t) act_stride * sizeof(float), row_bytes, n_rows);
+            int          k_stride         = act_stride;
+            if (act_in_tiles) {
                 dma_queue_pop(ctx->dma[0]);
+                activation_chunk = (const float *) vtcm_tiles[0] + g * n_rows * k;
+                k_stride         = k;
+            } else if (use_dma_activation) {
+                dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_f32_act, activation_chunk), f32_row_bytes,
+                               (size_t) act_stride * sizeof(float), f32_row_bytes, n_rows);
+                dma_queue_pop(ctx->dma[0]);
+                activation_chunk = vtcm_f32_act;
+                k_stride         = k;
             }
-            activation_transfer_task_state_t st = { vtcm_activation + g * act_head_size,
-                                                    use_dma_activation ? vtcm_f32_act : activation_chunk, 0,
-                                                    (int) n_rows, 0, k, use_dma_activation ? k : act_stride };
+            activation_transfer_task_state_t st = { vtcm_activation + g * act_head_size, activation_chunk, 0,
+                                                    (int) n_rows, 0, k, k_stride };
             worker_pool_run_func(ctx->worker_pool, transfer_activation_weight_tiles_worker_fn, &st, ctx->n_threads);
         }
-        if (use_dma_activation) {
+        if (!act_in_tiles && use_dma_activation) {
             for (int j = 0; j < 2 && j < n_chunk_cnt; ++j) {
                 hmx_f16_weight_dma_push(ctx, vtcm_dma[j], weight, weight_stride, k, n, n_chunk_n_cols, j);
             }
