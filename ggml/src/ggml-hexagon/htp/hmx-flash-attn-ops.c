@@ -1586,12 +1586,12 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
         scale /= logit_softcap;
     }
 
-    // The FP16 exp2 softmax: with HMX_FA_USE_EXP2_HF, and for unmasked attention with a padded head dim
-    // (the vision encoder). The masked LLM attention keeps the F32 exp.
+    // The FP16 exp2 softmax: with HMX_FA_USE_EXP2_HF, and for unmasked attention (the vision and audio encoders,
+    // the DiT). The masked LLM attention keeps the F32 exp.
 #ifdef HMX_FA_USE_EXP2_HF
     factx.exp2_hf = true;
 #else
-    factx.exp2_hf = mask == NULL && DK != neq0 && max_bias == 0.0f && logit_softcap == 0.0f;
+    factx.exp2_hf = mask == NULL && max_bias == 0.0f && logit_softcap == 0.0f;
 #endif
     // the softmax of fa_softmax_thread_exp2 (see fa_phase_softmax_and_build_d)
     const bool sm_exp2_rows = factx.exp2_hf && !mask && max_bias == 0.0f && logit_softcap == 0.0f;
