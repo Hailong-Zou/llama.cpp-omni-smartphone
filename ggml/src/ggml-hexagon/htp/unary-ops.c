@@ -554,16 +554,26 @@ static void softplus_f32(const float * restrict src,
                          const uint32_t row_elems,
                          const size_t   row_size,
                          int32_t *      op_params) {
-    // softplus(x) = log(1 + exp(x))
-    // Match CPU reference: ggml_compute_softplus_f32() in ggml-impl.h
-    for (uint32_t ir = 0; ir < num_rows; ir++) {
-        const float * restrict src_f = (const float *)((const uint8_t *)src + (ir * row_size));
-        float * restrict dst_f       = (float *)((uint8_t *)dst + (ir * row_size));
+    // softplus(x) = max(x, 0) + log1p(exp(-|x|)), log1p(e) = e * q(e) for e in (0, 1]: q is a degree 8 fit of
+    // log1p(e) / e (relative error 2.5e-7). The rows are VLEN-padded in VTCM, so whole vectors are processed.
+    static const float q[9] = { 9.999999209e-01f, -4.999925611e-01f, 3.331601317e-01f, -2.482566203e-01f, 1.905599423e-01f,
+                                -1.358400437e-01f, 7.754094836e-02f, -2.921053357e-02f, 5.186052630e-03f };
+    const HVX_Vector zero     = Q6_V_vzero();
+    const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
 
-        for (uint32_t i = 0; i < row_elems; i++) {
-            float x = src_f[i];
-            // For x > 20: softplus(x) ≈ x (avoids exp overflow)
-            dst_f[i] = (x > 20.0f) ? x : logf(1.0f + expf(x));
+    for (uint32_t ir = 0; ir < num_rows; ir++) {
+        const HVX_Vector * restrict v_src = (const HVX_Vector *) ((const uint8_t *) src + (ir * row_size));
+        HVX_Vector * restrict v_dst       = (HVX_Vector *) ((uint8_t *) dst + (ir * row_size));
+
+        for (uint32_t i = 0; i < (row_elems + VLEN_FP32 - 1) / VLEN_FP32; i++) {
+            const HVX_Vector x = v_src[i];
+            const HVX_Vector e = hvx_vec_exp_f32(hvx_vec_neg_f32(Q6_V_vand_VV(x, abs_mask)));
+            HVX_Vector p = hvx_vec_splat_f32(q[8]);
+            for (int k = 7; k >= 0; k--) {
+                p = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(p, e), hvx_vec_splat_f32(q[k])));
+            }
+            p        = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(p, e));
+            v_dst[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_Vsf_vmax_VsfVsf(x, zero), p));
         }
     }
 }
