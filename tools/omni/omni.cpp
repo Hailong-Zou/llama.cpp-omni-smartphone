@@ -1388,7 +1388,9 @@ static const char * llama_loop(struct omni_context * ctx_omni, common_params *pa
 // 修改sample_with_hidden来返回token ID（通过引用参数）
 // 🔧 [双工模式] 支持 listen_prob_scale 参数，增加 <|listen|> 的采样概率
 // 🔧 [双工模式] 支持 forbidden_token_ids，禁止采样 <|tts_pad|> 等 token
-static const char * sample_with_hidden_and_token(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past, float *& hidden_states, llama_token & token_id) {
+// defer != nullptr: an end token is not evaluated; its id goes to *defer and *n_past still advances,
+// so the caller writes it later at this position (nothing reads the forward of an end token)
+static const char * sample_with_hidden_and_token(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past, float *& hidden_states, llama_token & token_id, std::vector<llama_token> * defer = nullptr) {
     float * logits = llama_get_logits_ith(ctx_omni->ctx_llama, -1);
     
     // 🔧 [双工模式] 在采样前调整 logits
@@ -1451,7 +1453,13 @@ static const char * sample_with_hidden_and_token(struct common_sampler * smpl, s
     } else {
         ret = common_token_to_piece(ctx_omni->ctx_llama, id);
     }
-    eval_id_with_hidden(ctx_omni, params, id, n_past, hidden_states);
+    if (defer && is_end_token(ctx_omni, id)) {
+        defer->push_back(id);
+        (*n_past)++;
+        hidden_states = nullptr;
+    } else {
+        eval_id_with_hidden(ctx_omni, params, id, n_past, hidden_states);
+    }
     return ret.c_str();
 }
 
@@ -1462,8 +1470,8 @@ static const char * llama_loop_with_hidden(struct omni_context * ctx_omni, commo
 }
 
 // 新增：返回token ID的版本
-static const char * llama_loop_with_hidden_and_token(struct omni_context * ctx_omni, common_params *params, struct common_sampler * smpl, int &n_past, float *& hidden_states, llama_token & token_id) {
-    const char * tmp = sample_with_hidden_and_token(smpl, ctx_omni, params, &n_past, hidden_states, token_id);
+static const char * llama_loop_with_hidden_and_token(struct omni_context * ctx_omni, common_params *params, struct common_sampler * smpl, int &n_past, float *& hidden_states, llama_token & token_id, std::vector<llama_token> * defer = nullptr) {
+    const char * tmp = sample_with_hidden_and_token(smpl, ctx_omni, params, &n_past, hidden_states, token_id, defer);
     return tmp;
 }
 
@@ -3977,6 +3985,8 @@ struct DuplexTokenEmbCache {
     // key 是 duplex_do_prefill_one 里用到的固定字符串："<unit><image>" / "</image>" / "<slice>" / "</slice>" / "\n" / "<unit>"
     std::unordered_map<std::string, std::vector<float>> text_emb;
     std::unordered_map<std::string, int>                text_ntok;
+    // token id → embedding row，用于 decode 推迟的 token（listen / chunk_eos / chunk_tts_eos / </unit>）
+    std::unordered_map<llama_token, std::vector<float>> token_emb;
 };
 
 struct DuplexPipeline {
@@ -4002,6 +4012,11 @@ struct DuplexPipeline {
 
     // Stage 3: special-token embedding 查表（懒加载）
     DuplexTokenEmbCache emb_cache;
+
+    // decode 末尾没人读其输出的 token（结束 token、</unit>）：decode 只推进 n_past，
+    // 占据 [n_past - size, n_past)；下一帧 prefill 把它们排在本帧行之前、在原位置写入 KV。
+    // 只有 llm 线程读写。
+    std::vector<llama_token> deferred_tokens;
 
     // 🔧 已提交但尚未写入 ctx_llama KV 的 prefill 数量。
     // duplex_prefill 入口 +1；duplex_llm_thread_func 处理完一个 packet -1 并 notify。
@@ -9790,6 +9805,13 @@ static bool duplex_init_emb_cache(omni_context * ctx_omni, common_params * param
         dup->emb_cache.text_emb[text]  = std::move(buf);
     }
 
+    for (llama_token id : { ctx_omni->special_token_listen, ctx_omni->special_token_chunk_eos,
+                            ctx_omni->special_token_chunk_tts_eos, ctx_omni->special_token_unit_end }) {
+        if (id < 0) continue;
+        duplex_dequantize_row(emb_t, id, hidden, dup->emb_cache.token_emb[id]);
+        total_rows_loaded++;
+    }
+
     // 注意：先在释放 ctx_meta 之前拷贝所有需要的 metadata，避免 use-after-free
     const char * type_name_cached = ggml_type_name(emb_t->type);
     std::string type_name_str(type_name_cached ? type_name_cached : "?");
@@ -9861,6 +9883,12 @@ static bool duplex_do_prefill_one_fused(omni_context * ctx_omni, common_params *
     fused.reserve(128 * (size_t)hidden_size);
     int fused_ntok = 0;
 
+    // 上一帧 decode 推迟的 token 排在最前：它们的位置紧接在本帧之前
+    const int n_deferred = (int)dup->deferred_tokens.size();
+    for (llama_token id : dup->deferred_tokens) {
+        append_raw_emb(fused, fused_ntok, dup->emb_cache.token_emb.at(id).data(), 1, hidden_size);
+    }
+
     bool build_ok = true;
     if (has_vision) {
         int n_chunks         = (int)packet->vision_embed.size();
@@ -9903,6 +9931,9 @@ static bool duplex_do_prefill_one_fused(omni_context * ctx_omni, common_params *
     }
 
     // One shot prefill: 77 tokens 远小于 n_batch(512)，实际只会 1 次 llama_decode。
+    // n_past 退回到推迟 token 的起点，滑窗检查看到的 n_past + chunk 与不推迟时相同。
+    ctx_omni->n_past -= n_deferred;
+    dup->deferred_tokens.clear();
     if (!prefill_with_emb(ctx_omni, params, fused.data(),
                           fused_ntok, params->n_batch, &ctx_omni->n_past)) {
         LOG_ERR("duplex_fused: prefill_with_emb failed\n");
@@ -9918,9 +9949,9 @@ static bool duplex_do_prefill_one_fused(omni_context * ctx_omni, common_params *
     auto t_end = std::chrono::high_resolution_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t_end - t_begin).count();
     print_with_timestamp(
-        "[prof] llm prefill (fused) n_past=%d->%d tokens=%d ms=%.1f\n",
+        "[prof] llm prefill (fused) n_past=%d->%d tokens=%d ms=%.1f deferred=%d\n",
         n_past_0, ctx_omni->n_past,
-        ctx_omni->n_past - n_past_0, ms);
+        ctx_omni->n_past - n_past_0, ms, n_deferred);
     return true;
 }
 
@@ -9929,6 +9960,15 @@ static void duplex_do_prefill_one(omni_context * ctx_omni, common_params * param
                                   int hidden_size) {
     auto t_begin   = std::chrono::high_resolution_clock::now();
     int  n_past_0  = ctx_omni->n_past;
+
+    // 上一帧 decode 推迟的 token：先在原位置写入
+    DuplexPipeline * dup = ctx_omni->duplex;
+    const int n_deferred = (int)dup->deferred_tokens.size();
+    if (n_deferred > 0) {
+        ctx_omni->n_past -= n_deferred;
+        eval_tokens(ctx_omni, params, dup->deferred_tokens, params->n_batch, &ctx_omni->n_past);
+        dup->deferred_tokens.clear();
+    }
 
     // 单 packet 版本：语义上等价于原 batch.size()==1 的情况。
     // duplex 下 prefill/decode 必须严格 1-1 配对，否则 decode 的 KV 上下文会被
@@ -9996,9 +10036,9 @@ static void duplex_do_prefill_one(omni_context * ctx_omni, common_params * param
     auto t_end = std::chrono::high_resolution_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t_end - t_begin).count();
     print_with_timestamp(
-        "[prof] llm prefill n_past=%d->%d tokens=%d ms=%.1f\n",
+        "[prof] llm prefill n_past=%d->%d tokens=%d ms=%.1f deferred=%d\n",
         n_past_0, ctx_omni->n_past,
-        ctx_omni->n_past - n_past_0, ms);
+        ctx_omni->n_past - n_past_0, ms, n_deferred);
 }
 
 // ---------------------------------------------------------------------------
@@ -10051,17 +10091,22 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     // decode 开始时的 cache 长度（prefill 已完成写入，这里取值才准确）
     int decode_start_cache_len = ctx_omni->n_past;
 
+    // 本帧最后的 token（结束 token、</unit>）没人读其前向：只占位置，下一帧 prefill 写入 KV
+    DuplexPipeline * dup = ctx_omni->duplex;
+    auto defer_token = [&](llama_token id) {
+        dup->deferred_tokens.push_back(id);
+        ctx_omni->n_past++;
+    };
+
     // ---- force_listen：会话开局强制 LISTEN N 次 ----
     if (ctx_omni->force_listen_used < ctx_omni->force_listen_count) {
         ctx_omni->force_listen_used++;
         if (ctx_omni->special_token_listen >= 0) {
             common_sampler_accept(ctx_omni->ctx_sampler, ctx_omni->special_token_listen, true);
-            std::vector<llama_token> tokens = {ctx_omni->special_token_listen};
-            eval_tokens(ctx_omni, params, tokens, params->n_batch, &ctx_omni->n_past);
+            defer_token(ctx_omni->special_token_listen);
         }
         if (ctx_omni->special_token_unit_end >= 0) {
-            std::vector<llama_token> tokens = {ctx_omni->special_token_unit_end};
-            eval_tokens(ctx_omni, params, tokens, params->n_batch, &ctx_omni->n_past);
+            defer_token(ctx_omni->special_token_unit_end);
         }
         ctx_omni->slide_last_was_listen = true;
         ctx_omni->ended_with_listen     = true;
@@ -10117,7 +10162,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
             tmp = llama_loop_with_hidden_and_token(
                 ctx_omni, params, ctx_omni->ctx_sampler,
-                ctx_omni->n_past, hidden_states, sampled_token);
+                ctx_omni->n_past, hidden_states, sampled_token, &dup->deferred_tokens);
             if (first_tok_ms < 0) {
                 first_tok_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::high_resolution_clock::now() - t_dec_begin).count();
@@ -10187,17 +10232,20 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         // chunk 限制：强制补 <|chunk_eos|> token 结束本轮
         if (chunk_limit_reached) {
             if (ctx_omni->special_token_chunk_eos >= 0) {
-                std::vector<llama_token> t = {ctx_omni->special_token_chunk_eos};
-                eval_tokens(ctx_omni, params, t, params->n_batch, &ctx_omni->n_past);
+                defer_token(ctx_omni->special_token_chunk_eos);
             }
             llm_finish            = true;
             current_chunk_tokens  = 0;
         }
 
-        // duplex chunk 末尾写入 </unit>
+        // duplex chunk 末尾写入 </unit>；未结束时（满 step_size）下一次采样要读它的输出，不能推迟
         if (ctx_omni->special_token_unit_end >= 0) {
-            std::vector<llama_token> t = {ctx_omni->special_token_unit_end};
-            eval_tokens(ctx_omni, params, t, params->n_batch, &ctx_omni->n_past);
+            if (llm_finish) {
+                defer_token(ctx_omni->special_token_unit_end);
+            } else {
+                std::vector<llama_token> t = {ctx_omni->special_token_unit_end};
+                eval_tokens(ctx_omni, params, t, params->n_batch, &ctx_omni->n_past);
+            }
         }
 
         il += total_tokens_generated;
@@ -10301,12 +10349,13 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     print_with_timestamp(
         "[prof] llm decode n_past=%d->%d tokens=%d ms=%.1f listen=%d first_ms=%.1f tts_wait_ms=%.1f"
         " wait_vpm_ms=%.1f wait_apm_ms=%.1f wait_llm_ms=%.1f wait_tts_ms=%.1f wait_other_ms=%.1f"
-        " vtcm_wait_ms=%.1f\n",
+        " vtcm_wait_ms=%.1f deferred=%d\n",
         n_past_dec_0, ctx_omni->n_past, ctx_omni->n_past - n_past_dec_0,
         dec_ms, (int)ctx_omni->ended_with_listen.load(), first_tok_ms, tts_wait_ms,
         htp_dec.lock_wait_us[DUPLEX_MOD_VPM] / 1000.0, htp_dec.lock_wait_us[DUPLEX_MOD_APM] / 1000.0,
         htp_dec.lock_wait_us[DUPLEX_MOD_LLM] / 1000.0, htp_dec.lock_wait_us[DUPLEX_MOD_TTS] / 1000.0,
-        htp_dec.lock_wait_us[DUPLEX_MOD_OTHER] / 1000.0, htp_dec.vtcm_wait_us / 1000.0);
+        htp_dec.lock_wait_us[DUPLEX_MOD_OTHER] / 1000.0, htp_dec.vtcm_wait_us / 1000.0,
+        (int)dup->deferred_tokens.size());
     return true;
 }
 
@@ -11923,6 +11972,9 @@ bool clean_kvcache(struct omni_context * ctx_omni) {
         // 重置 n_past 到 n_keep
         int old_n_past = ctx_omni->n_past;
         ctx_omni->n_past = ctx_omni->n_keep;
+        if (ctx_omni->duplex) {
+            ctx_omni->duplex->deferred_tokens.clear();
+        }
         print_with_timestamp("🧹 clean_kvcache: n_past 从 %d 重置到 %d\n", old_n_past, ctx_omni->n_past);
         
         // 🔧 [#39 滑动窗口] 重置滑窗状态
