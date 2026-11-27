@@ -11882,6 +11882,17 @@ bool omni_duplex_session_begin(struct omni_context * ctx_omni,
         return false;
     }
 
+    // 预热 CPU decode：加载后 CPU 权重有一部分被换出，第一次 CPU 前向要把它们换回来（首个 SPEAK 帧 decode 1795 ms，run 1917）。
+    // 在这里做一次单 token 前向，再删掉它的 KV。
+    if (ctx_omni->model_decode) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        int  n_past = ctx_omni->n_past;
+        eval_id(ctx_omni, ctx_omni->params, ctx_omni->special_token_listen, &n_past);
+        llama_memory_seq_rm(llama_get_memory(ctx_omni->ctx_llama), 0, ctx_omni->n_past, -1);
+        print_with_timestamp("[prof] llm warmup ms=%.1f\n",
+            std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
+    }
+
     // 2. 创建 session 并启动 worker 线程
     auto * sess = new DuplexSession();
     sess->running.store(true);
