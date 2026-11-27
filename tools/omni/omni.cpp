@@ -45,6 +45,9 @@
 #include <sstream>
 #include <random>
 #include <cstdarg>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 #include <signal.h>
 
 #ifdef _WIN32
@@ -6404,6 +6407,11 @@ static void merge_wav_files(const std::string& output_dir, int num_chunks) {
 void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *params) {
     duplex_htp_set_module(DUPLEX_MOD_TTS);
     omni_cpu_pin_thread("tts");
+#if defined(__linux__)
+    // TTS-LLM 和 llm 线程（LLM decode 的 worker 0）共用 cpu7。两者都能跑时让 decode 先跑：decode 一步等最慢的 worker，
+    // 和 TTS-LLM 重叠的一步慢 115 ms（run 1736）。llm 线程在 NPU prefill 时睡在 DSP 等待里，TTS-LLM 主要在这时跑
+    setpriority(PRIO_PROCESS, 0, 10);
+#endif
 
     // TTS model state
     int tts_n_past = 0;
