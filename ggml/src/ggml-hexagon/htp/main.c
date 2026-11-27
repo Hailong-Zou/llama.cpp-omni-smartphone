@@ -896,6 +896,14 @@ process:
         for (uint32_t i=0; i < n_ops; i++) {
             struct profile_data prof;
 
+            // A session of higher priority asked for VTCM (release callback): hand it over before the next op,
+            // not only at the end of the batch (up to 1024 ops), then take it back and go on with this batch.
+            // Each op keeps its data in VTCM only while it runs and unlocks HMX at its end.
+            if (ctx->vtcm_needs_release) {
+                vtcm_release(ctx);
+                vtcm_acquire(ctx);
+            }
+
             if (ctx->early_wakeup && i == (n_ops-1)) {
                 // wake up the host before starting the last op
                 dspqueue_write_early_wakeup_noblock(queue, 0, 0);
