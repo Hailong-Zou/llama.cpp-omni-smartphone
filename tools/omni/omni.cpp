@@ -3977,6 +3977,7 @@ struct DuplexEncodeReq {
     std::string img_fname;
     int         index;
     int         max_slice_nums;  // -1 = 使用全局
+    bool        image_only = false;  // omni_duplex_push_image 提前提交的图片：只做 VPM，结果给下一个帧请求
 };
 
 struct DuplexPrefillPacket {
@@ -4016,6 +4017,10 @@ struct DuplexPipeline {
     std::mutex  encoder_mtx;
     std::condition_variable encoder_cv;
     static constexpr size_t ENCODER_QUEUE_CAP = 16;
+
+    // image_only 请求编出的图片 embedding 和它的 VPM 耗时，属于队列里的下一个帧请求（FIFO）。只有 encoder 线程读写。
+    std::vector<std::vector<float>> early_vision;
+    double early_vpm_ms = 0.0;
 
     // ---------- llm ----------
     std::thread llm_thread;
@@ -9673,16 +9678,31 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
             return std::chrono::duration<double, std::milli>(t1 - t0).count();
         };
 
+        if (req->image_only) {
+            dup->early_vpm_ms = vpm_task();
+            duplex_print_encoder_work("vpm", req->index, dup->early_vpm_ms, vpm_htp);
+            dup->early_vision = std::move(packet->vision_embed);
+            delete packet;
+            delete req;
+            continue;
+        }
+
         double vpm_ms = 0.0, apm_ms = 0.0;
-        if (has_img && has_aud) {
-            // 真并行：APM 放到独立线程，VPM 在当前线程跑
-            auto apm_future = std::async(std::launch::async, apm_task);
+        if (!has_img && !dup->early_vision.empty()) {
+            packet->vision_embed = std::move(dup->early_vision);
+            dup->early_vision.clear();
+            vpm_ms = dup->early_vpm_ms;
+        }
+        // 真并行：APM 放到独立线程（apm_task 把所在线程绑到 apm 核），VPM 在当前线程跑
+        std::future<double> apm_future;
+        if (has_aud) {
+            apm_future = std::async(std::launch::async, apm_task);
+        }
+        if (has_img) {
             vpm_ms = vpm_task();
+        }
+        if (has_aud) {
             apm_ms = apm_future.get();
-        } else if (has_img) {
-            vpm_ms = vpm_task();
-        } else if (has_aud) {
-            apm_ms = apm_task();
         }
 
         auto t_enc_end = std::chrono::high_resolution_clock::now();
@@ -10571,6 +10591,33 @@ static bool duplex_prefill(omni_context * ctx_omni,
     dup->in_flight_prefill.fetch_add(1);
     dup->encoder_cv.notify_all();
     return true;
+}
+
+// 提前提交一帧的图片：encoder 线程按队列顺序立即做 VPM，结果给它之后的下一个帧请求。
+// 不计入 in_flight_prefill（没有对应的 LLM prefill）。
+static void duplex_push_image(omni_context * ctx_omni, const std::string & img_fname,
+                              int index, int max_slice_nums) {
+    DuplexPipeline * dup = ctx_omni->duplex;
+
+    DuplexEncodeReq * req = new DuplexEncodeReq();
+    req->img_fname      = img_fname;
+    req->index          = index;
+    req->max_slice_nums = max_slice_nums;
+    req->image_only     = true;
+
+    {
+        std::unique_lock<std::mutex> lk(dup->encoder_mtx);
+        dup->encoder_cv.wait(lk, [&]{
+            return dup->encoder_queue.size() < DuplexPipeline::ENCODER_QUEUE_CAP
+                || !dup->running.load();
+        });
+        if (!dup->running.load()) {
+            delete req;
+            return;
+        }
+        dup->encoder_queue.push(req);
+    }
+    dup->encoder_cv.notify_all();
 }
 
 static bool duplex_decode(omni_context * ctx_omni,
@@ -11733,6 +11780,7 @@ struct OmniDuplexPendingFrame {
     OmniDuplexFrame frame;
     int64_t frame_id;
     std::chrono::high_resolution_clock::time_point t_push;
+    bool image_only = false;  // omni_duplex_push_image：frame_id 是它所属的下一帧的 id
 };
 
 struct OmniDuplexInflightFrame {
@@ -11785,6 +11833,11 @@ static void duplex_session_prefill_worker_func(omni_context * ctx_omni) {
         }
         // pending 出队 → 通知 push_frame 阻塞侧（如有）队列有空位
         sess->pending_cv.notify_all();
+
+        if (pf.image_only) {
+            duplex_push_image(ctx_omni, pf.frame.img_fname, (int)pf.frame_id, pf.frame.max_slice_nums);
+            continue;
+        }
 
         // 调底层 stream_prefill。duplex 路径下这是非阻塞的（推到 encoder_queue 立即返回）。
         bool ok = stream_prefill(ctx_omni, pf.frame.aud_fname, pf.frame.img_fname,
@@ -11928,6 +11981,31 @@ int64_t omni_duplex_push_frame(struct omni_context * ctx_omni,
     sess->in_flight.fetch_add(1);
     sess->pending_cv.notify_all();
     return pf.frame_id;
+}
+
+bool omni_duplex_push_image(struct omni_context * ctx_omni,
+                            const std::string & img_fname,
+                            int max_slice_nums) {
+    if (!ctx_omni || !ctx_omni->duplex_session) return false;
+    DuplexSession * sess = ctx_omni->duplex_session;
+    if (!sess->running.load()) return false;
+
+    OmniDuplexPendingFrame pf;
+    pf.frame.img_fname      = img_fname;
+    pf.frame.max_slice_nums = max_slice_nums;
+    pf.frame_id             = sess->frame_id_counter.load() + 1;
+    pf.image_only           = true;
+
+    {
+        std::unique_lock<std::mutex> lk(sess->pending_mtx);
+        sess->pending_cv.wait(lk, [&]{
+            return sess->pending_frames.size() < DuplexSession::PENDING_MAX || !sess->running.load();
+        });
+        if (!sess->running.load()) return false;
+        sess->pending_frames.push(std::move(pf));
+    }
+    sess->pending_cv.notify_all();
+    return true;
 }
 
 bool omni_duplex_wait_next_frame(struct omni_context * ctx_omni,

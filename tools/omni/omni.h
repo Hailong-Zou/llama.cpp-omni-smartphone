@@ -578,6 +578,12 @@ bool omni_duplex_session_begin(struct omni_context * ctx_omni,
 int64_t omni_duplex_push_frame(struct omni_context * ctx_omni,
                                const OmniDuplexFrame & frame);
 
+// 提前提交下一帧的图片：立即做 VPM 编码，结果给之后下一次 push_frame 的帧（该帧 img_fname 留空）。
+// 用于在一个 chunk 结束前先编码这个 chunk 里取到的视频帧。返回 false 表示会话未启动。
+bool omni_duplex_push_image(struct omni_context * ctx_omni,
+                            const std::string & img_fname,
+                            int max_slice_nums = -1);
+
 // 阻塞拿下一帧的处理结果（按 push 顺序 FIFO）。
 //   timeout_ms < 0 : 无限等待
 //   timeout_ms = 0 : 非阻塞 try_pop
