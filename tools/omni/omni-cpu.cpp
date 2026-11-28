@@ -17,13 +17,16 @@
 
 // V: the vocoder (the T2W thread is worker 0, on cpu3); llm: the decode (and lm_head) workers on cpu4-6, the LLM
 // thread on cpu7; the encoder thread (VPM) and the APM thread share cpu4-5 with one worker each; the TTS-LLM on
-// cpu7 (it runs after a decode chunk, so it rarely overlaps the decode)
-static const char * k_default_plan = "voc=0-3:4:strict/llm=4-7:4:strict/vpm=4-5:2/apm=4-5:2/tts=7:1";
+// cpu7 (it runs after a decode chunk, so it rarely overlaps the decode). The decode workers spin in their barriers:
+// the WALT governor sets the clock from busy time, and with sleeping barriers the decode cores ran at about 2.5 GHz
+// of 3.5 / 4.3 GHz (run npuduplex_20261127_2025)
+static const char * k_default_plan = "voc=0-3:4:strict/llm=4-7:4:strict:spin/vpm=4-5:2/apm=4-5:2/tts=7:1";
 
 struct omni_cpu_entry {
     std::vector<int> cpus;   // ascending
     int              n_threads = 0;
     bool             strict    = false;
+    bool             spin      = false;
     omni_cpu_pool    pool      = { nullptr, 0 };
 };
 
@@ -64,7 +67,10 @@ static void omni_cpu_init_locked() {
             }
         }
         e.n_threads = std::atoi(parts[1].c_str());
-        e.strict    = parts.size() > 2 && parts[2] == "strict";
+        for (size_t k = 2; k < parts.size(); k++) {
+            e.strict |= parts[k] == "strict";
+            e.spin   |= parts[k] == "spin";
+        }
         g_cpu_plan[entry.substr(0, eq)] = e;
     }
 }
@@ -102,7 +108,9 @@ const omni_cpu_pool * omni_cpu_pool_get(const char * module) {
             tpp.cpumask[c] = true;
         }
         tpp.strict_cpu = e.strict;
-        tpp.poll       = 0;     // idle workers sleep; ggml_barrier spins only briefly, then sleeps
+        // poll 0: idle workers sleep, ggml_barrier spins only briefly, then sleeps; poll 1: barriers only spin, idle
+        // workers spin about a millisecond for the next graph, then sleep
+        tpp.poll       = e.spin ? 1 : 0;
         tpp.paused     = true;  // pins no thread now: the first graph pins its caller as worker 0
         e.pool         = { ggml_threadpool_new(&tpp), e.n_threads };
         printf("omni-cpu: pool %s: %d threads on cpus %s%s, module thread on cpus %s\n", module, e.n_threads,

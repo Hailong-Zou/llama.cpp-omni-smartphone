@@ -3,8 +3,9 @@
 #include "ggml.h"
 
 // CPU core islands: one persistent ggml threadpool per module, pinned to the cores of the core plan.
-// Plan: OMNI_CPU_PLAN, entries "module=cpus:threads[:strict]" separated by '/' (cpus like "0-3" or "4,5,6");
-// strict pins each thread to one core, otherwise the pool threads share all cores of the entry.
+// Plan: OMNI_CPU_PLAN, entries "module=cpus:threads[:strict][:spin]" separated by '/' (cpus like "0-3" or "4,5,6");
+// strict pins each thread to one core, otherwise the pool threads share all cores of the entry; spin makes the pool
+// threads wait in their barriers by spinning, not sleeping.
 // OMNI_CPU_PIN=0 turns pools and pinning off: the modules keep ggml's per-graph threads.
 
 struct omni_cpu_pool {
