@@ -10,6 +10,10 @@
 #include <vector>
 #include <cstddef>
 #include <cstdlib>
+
+// token2mel 每个窗口的图计算（DiT）前后各调用一次；omni 的 duplex 用它知道 DiT 窗口什么时候在跑。
+// before 可以阻塞。在 T2W 开始前设置。
+void token2wav_set_compute_hooks(std::function<void()> before, std::function<void()> after);
 #include <new>
 #include "ggml-backend.h"
 #include "ggml-alloc.h"

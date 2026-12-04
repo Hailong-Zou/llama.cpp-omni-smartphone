@@ -4056,6 +4056,9 @@ struct DuplexPipeline {
     // 本帧第一次采样消费它：采到 <|speak|> 则保留，否则删掉。只有 llm 线程读写。
     int spec_speak_pos = -1;
 
+    // 这一轮已有 SPEAK unit 送进 TTS；以 LISTEN 结束的帧清掉。只有 llm 线程读写。
+    bool speak_turn = false;
+
     // 🔧 已提交但尚未写入 ctx_llama KV 的 prefill 数量。
     // duplex_prefill 入口 +1；duplex_llm_thread_func 处理完一个 packet -1 并 notify。
     // duplex_decode 入口会等该计数归零，保证 decode 开始时上下文已完整。
@@ -9086,6 +9089,8 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
 //                                              ↓
 //   T2W线程检测到 simplex_round_idx != last_round_idx -> 更新 tts_wav_output_dir
 // ==============================================================================
+static void duplex_npu_arb_turn_end();
+
 void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) {
     print_with_timestamp("T2W thread (C++) started\n");
     fflush(stdout);
@@ -9143,6 +9148,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             ctx_omni->break_event = false;
             token_buffer = {4218, 4218, 4218};  // 重置 buffer
             wav_idx = 0;  // 重置 wav index
+            duplex_npu_arb_turn_end();
             
             // 🔧 [修复竞态条件] 在 T2W 线程处理完打断后递增 wav_turn_base
             // 原因：确保当前轮次的所有 wav 文件使用旧的编号，然后再切换到新编号
@@ -9425,6 +9431,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                     // 单工和双工模式都只重置 token_buffer，保持 Token2Wav 的 stream 状态
                     // 重新初始化buffer（3个静音token作为前缀）
                     token_buffer = {4218, 4218, 4218};
+                    duplex_npu_arb_turn_end();
                     
                     // 🔧 [修复竞态条件] 在 T2W 线程处理完 is_final 后递增 wav_turn_base
                     // 原因：确保当前轮次的所有 wav 文件使用旧的编号，然后再切换到新编号
@@ -9504,6 +9511,76 @@ void t2w_thread_func(struct omni_context * ctx_omni, common_params *params) {
 // 下面直接是实现部分。
 // ============================================================================
 
+// 一轮的第一个 DiT 窗口先用 NPU：每个 HTP 会话占整个 VTCM，NPU 一次只跑一个会话，LLM prefill 的 DSP 优先级高于 DiT
+// （HTP3），而 DSP 优先级只在会话开始时设（htp_iface_start）。下一个 chunk 的 prefill（约 push + 1048 ms）落进一轮的第一个
+// DiT 窗口时，窗口从约 190 ms 拖到约 500 ms，首响跟着晚。所以从一轮的第一个 SPEAK unit 送进 TTS 起，LLM prefill 开始前
+// 等这一轮的第一个 DiT 窗口算完；轮次结束、打断、或一次 prefill 等满 600 ms 也放开。
+// 进程级，T2W 线程可能比 pipeline 活得久。
+struct DuplexNpuArb {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool hold       = false;          // LLM prefill 开始前要等
+    bool first_next = true;           // 下一个 DiT 窗口是一轮的第一个（T2W 线程在轮次结束时置位）
+    bool dit_first  = false;          // 一轮的第一个 DiT 窗口在跑
+    std::chrono::high_resolution_clock::time_point dit_start;
+};
+static DuplexNpuArb g_npu_arb;
+
+// T2W 线程：一轮的最后一个窗口算完，或打断。下一个 DiT 窗口是新一轮的第一个
+static void duplex_npu_arb_turn_end() {
+    {
+        std::lock_guard<std::mutex> lk(g_npu_arb.mtx);
+        g_npu_arb.first_next = true;
+        g_npu_arb.hold       = false;
+    }
+    g_npu_arb.cv.notify_all();
+}
+
+// LLM 线程：一轮的第一个 SPEAK unit 送进 TTS
+static void duplex_npu_arb_hold_arm() {
+    std::lock_guard<std::mutex> lk(g_npu_arb.mtx);
+    g_npu_arb.hold = true;
+}
+
+// token2mel 每个窗口前后的 hook；建 pipeline 时设一次，在 T2W 线程开始前
+static void duplex_npu_arb_install() {
+    using clk = std::chrono::high_resolution_clock;
+    token2wav_set_compute_hooks(
+        [] {
+            std::lock_guard<std::mutex> lk(g_npu_arb.mtx);
+            g_npu_arb.dit_first   = g_npu_arb.first_next;
+            g_npu_arb.first_next  = false;
+            g_npu_arb.dit_start   = clk::now();
+        },
+        [] {
+            double ms;
+            bool   first;
+            {
+                std::lock_guard<std::mutex> lk(g_npu_arb.mtx);
+                ms    = std::chrono::duration<double, std::milli>(clk::now() - g_npu_arb.dit_start).count();
+                first = g_npu_arb.dit_first;
+                if (first) {
+                    g_npu_arb.hold = false;
+                }
+                g_npu_arb.dit_first = false;
+            }
+            g_npu_arb.cv.notify_all();
+            print_with_timestamp("[prof] dit window ms=%.1f first=%d\n", ms, first ? 1 : 0);
+        });
+}
+
+// LLM prefill 前：等这一轮的第一个 DiT 窗口算完，最多 600 ms，等满就放开
+static void duplex_npu_arb_prefill_hold() {
+    std::unique_lock<std::mutex> lk(g_npu_arb.mtx);
+    if (!g_npu_arb.hold) return;
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    g_npu_arb.cv.wait_for(lk, std::chrono::milliseconds(600), [] { return !g_npu_arb.hold; });
+    g_npu_arb.hold = false;
+    lk.unlock();
+    print_with_timestamp("[prof] llm prefill hold ms=%.1f\n",
+                         std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
+}
+
 static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * params);
 static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * params);
 static bool duplex_init_emb_cache(omni_context * ctx_omni, common_params * params);
@@ -9522,6 +9599,7 @@ static void duplex_start_threads(omni_context * ctx_omni, common_params * params
 
     if (ctx_omni->duplex == nullptr) {
         ctx_omni->duplex = new DuplexPipeline();
+        duplex_npu_arb_install();
     }
     DuplexPipeline * dup = ctx_omni->duplex;
 
@@ -10372,6 +10450,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         if (ctx_omni->use_tts && ctx_omni->tts_thread_info
             && (!response.empty() || llm_finish))
         {
+            // 一轮的第一个 SPEAK unit：之后的 prefill 等这一轮的第一个 DiT 窗口
+            if (!response.empty() && !dup->speak_turn) {
+                dup->speak_turn = true;
+                duplex_npu_arb_hold_arm();
+            }
             LLMOut * llm_out = new LLMOut();
             llm_out->text            = response;
             llm_out->n_past          = ctx_omni->n_past;
@@ -10434,6 +10517,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         print_with_timestamp("Duplex decode: round boundary at n_past=%d, total=%zu\n",
                              ctx_omni->n_past, ctx_omni->round_start_positions.size());
         ctx_omni->current_turn_id++;
+        dup->speak_turn = false;
     }
 
     const auto htp_dec = duplex_htp_delta(htp_dec_0, duplex_htp_stats());
@@ -10545,6 +10629,7 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
             dup->llm_cv.notify_all();  // encoder 在等 prefill_queue 腾位
 
             if (packet) {
+                duplex_npu_arb_prefill_hold();
                 // Stage 3: 先试 fused（1 次 llama_decode），失败回退到老 5-7 段路径。
                 if (!duplex_do_prefill_one_fused(ctx_omni, params, packet, hidden_size)) {
                     duplex_do_prefill_one(ctx_omni, params, packet, hidden_size);

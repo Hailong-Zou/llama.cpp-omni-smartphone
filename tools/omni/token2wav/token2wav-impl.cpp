@@ -122,6 +122,14 @@ static void omni_set_cuda_disable_graph(ggml_backend_t backend, bool disable) {
 #endif
 #endif
 
+static std::function<void()> g_t2m_before;
+static std::function<void()> g_t2m_after;
+
+void token2wav_set_compute_hooks(std::function<void()> before, std::function<void()> after) {
+    g_t2m_before = std::move(before);
+    g_t2m_after  = std::move(after);
+}
+
 namespace omni {
 namespace flow {
 namespace {
@@ -9234,9 +9242,15 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
             omni_set_cuda_disable_graph(loader_.backend(), /*disable=*/true);
         }
         ggml_backend_sched_t sched = last_chunk ? sess_->sched_last : sess_->sched_nonlast;
+        if (g_t2m_before) {
+            g_t2m_before();
+        }
         const auto           t0    = std::chrono::steady_clock::now();
         const ggml_status    st    = sched ? ggml_backend_sched_graph_compute(sched, gf)
                                            : ggml_backend_graph_compute(loader_.backend(), gf);
+        if (g_t2m_after) {
+            g_t2m_after();
+        }
         if (sched && runner_sched_log_level() > 0) {
             std::fprintf(stderr, "[t2m-sched] window=%d graph=%s splits=%d compute_ms=%.1f\n", sess_->n_windows,
                          last_chunk ? "last" : "nonlast", ggml_backend_sched_get_n_splits(sched),
