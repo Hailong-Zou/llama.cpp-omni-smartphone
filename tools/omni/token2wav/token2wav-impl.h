@@ -58,7 +58,8 @@ struct flowSetupCacheOut {
 struct flowInferenceChunkOut {
     ggml_tensor * feat_ctb = nullptr;
     ggml_tensor * conformer_cnn_cache = nullptr;
-    ggml_tensor * conformer_att_cache = nullptr;
+    ggml_tensor * conformer_att_cache = nullptr;  // not set when the cache is written in place
+    std::vector<ggml_tensor *> conformer_att_cache_writes;  // in place: the CPY nodes into conformer_att_cache_in
     flow_matching::fmCFMCache * estimator_cache = nullptr;
 };
 // CoreML 路径：encoder + projector 输出到 mu，跳过 decoder（DiT 走 CoreML）。
@@ -101,7 +102,8 @@ class flowCausalMaskedDiffWithXvec {
                                                       const flow_matching::fmCFMCache * estimator_cache_in,
                                                       int                               n_timesteps,
                                                       float                             temperature,
-                                                      flow_matching::fmCFMCache *       estimator_cache_out) const;
+                                                      flow_matching::fmCFMCache *       estimator_cache_out,
+                                                      bool conformer_att_cache_in_place = false) const;
     // ANE 路径用：只 build encoder + projector + spk affine，输出 mu / spk_proj / 新 conformer cache。
     // 与 build_inference_chunk_graph 前半段语义完全一致，仅去掉 decoder/CFG/ODE 部分。
     flowEncoderOnlyOut build_inference_chunk_encoder_only_graph(
@@ -140,7 +142,7 @@ class flowExtraModelLoaderGGUF {
     ~flowExtraModelLoaderGGUF();
     flowExtraModelLoaderGGUF(const flowExtraModelLoaderGGUF &)             = delete;
     flowExtraModelLoaderGGUF & operator=(const flowExtraModelLoaderGGUF &) = delete;
-    bool load_from_file(const std::string & gguf_path, ggml_backend_t backend);
+    bool load_from_file(const std::string & gguf_path, ggml_backend_t backend, bool f16_matrix_weights = false);
     ggml_tensor * get_tensor(const std::string & name) const;
     ggml_context * ctx_meta() const { return ctx_meta_; }
     ggml_context * ctx_data() const { return ctx_data_; }
@@ -1377,7 +1379,8 @@ class ueRelPositionMultiHeadedAttention final : public ueMultiHeadedAttention {
     void set_relpos_parameters(ggml_tensor * linear_pos_weight,
                                ggml_tensor * pos_bias_u,
                                ggml_tensor * pos_bias_v);
-    ggml_tensor * build_rel_shift(ggml_context * ctx, ggml_tensor * x_tp_tq_hb) const;
+    // x_padded_front: x already has the zero column in front (2 Tk positions instead of 2 Tk - 1)
+    ggml_tensor * build_rel_shift(ggml_context * ctx, ggml_tensor * x_tp_tq_hb, bool x_padded_front = false) const;
     ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * x_tp_tq_hb) const {
         return build_rel_shift(ctx, x_tp_tq_hb);
     }
@@ -1542,26 +1545,32 @@ class ueUpsampleConformerEncoderV2 {
         out.ys_ctb = build_forward_graph(ctx, xs_ctb, masks, &out.masks);
         return out;
     }
+    // att_cache_writes set: each layer writes its new K/V straight into its slot of att_cache (the frames that
+    // the trimmed packed cache would keep) and *new_att_cache_out stays null
     ggml_tensor * build_forward_chunk_graph(ggml_context * ctx,
                                             ggml_tensor *  xs_ctb,
                                             bool           last_chunk,
                                             ggml_tensor *  cnn_cache_ctb,
                                             ggml_tensor *  att_cache,
                                             ggml_tensor ** new_cnn_cache_ctb_out,
-                                            ggml_tensor ** new_att_cache_out) const;
+                                            ggml_tensor ** new_att_cache_out,
+                                            std::vector<ggml_tensor *> * att_cache_writes = nullptr) const;
     struct ueForwardChunkOut {
         ggml_tensor * ys_ctb            = nullptr;
         ggml_tensor * new_cnn_cache_ctb = nullptr;
         ggml_tensor * new_att_cache     = nullptr;
+        std::vector<ggml_tensor *> att_cache_writes;
     };
     ueForwardChunkOut forward_chunk(ggml_context * ctx,
                                     ggml_tensor *  xs_ctb,
-                                    bool           last_chunk    = false,
-                                    ggml_tensor *  cnn_cache_ctb = nullptr,
-                                    ggml_tensor *  att_cache     = nullptr) const {
+                                    bool           last_chunk         = false,
+                                    ggml_tensor *  cnn_cache_ctb      = nullptr,
+                                    ggml_tensor *  att_cache          = nullptr,
+                                    bool           att_cache_in_place = false) const {
         ueForwardChunkOut out;
         out.ys_ctb = build_forward_chunk_graph(ctx, xs_ctb, last_chunk, cnn_cache_ctb, att_cache,
-                                               &out.new_cnn_cache_ctb, &out.new_att_cache);
+                                               &out.new_cnn_cache_ctb, &out.new_att_cache,
+                                               att_cache_in_place ? &out.att_cache_writes : nullptr);
         return out;
     }
   private:
@@ -1593,6 +1602,8 @@ class ueUpsampleConformerEncoderV2 {
 struct gguf_context;
 namespace omni {
 namespace upsample_encoder_v2 {
+// builds the encoder graphs for the device (set by flowGGUFModelLoader::load_from_gguf with sched)
+void ue_set_npu_graph(bool on);
 class ueUpsampleEncoderModelLoaderGGUF {
   public:
     ueUpsampleEncoderModelLoaderGGUF();
@@ -1600,7 +1611,7 @@ class ueUpsampleEncoderModelLoaderGGUF {
     ueUpsampleEncoderModelLoaderGGUF(const ueUpsampleEncoderModelLoaderGGUF &)             = delete;
     ueUpsampleEncoderModelLoaderGGUF & operator=(const ueUpsampleEncoderModelLoaderGGUF &) = delete;
     void reset();
-    bool load_from_file(const std::string & gguf_path, ggml_backend_t backend);
+    bool load_from_file(const std::string & gguf_path, ggml_backend_t backend, bool f16_matrix_weights = false);
     ggml_tensor * get_tensor(const std::string & name) const;
     const std::string & path() const { return path_; }
   private:
