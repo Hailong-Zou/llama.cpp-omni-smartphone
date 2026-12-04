@@ -1544,7 +1544,12 @@ bool projector_init(projector_model & model, const std::string & fname, bool use
         gguf_free(ctx_gguf);
         return false;
     }
-    
+    // A few small matmuls: run them on the calling (TTS) thread. With the default 4 threads every call made a new
+    // pool of spinning threads, all pinned to the TTS core with its low priority: about 95 ms per call.
+    if (ggml_backend_is_cpu(model.backend)) {
+        ggml_backend_cpu_set_n_threads(model.backend, 1);
+    }
+
     model.buf_type = ggml_backend_get_default_buffer_type(model.backend);
     
     const int64_t n_tensors = gguf_get_n_tensors(ctx_gguf);
@@ -1622,6 +1627,11 @@ bool projector_init(projector_model & model, const std::string & fname, bool use
 }
 
 void projector_free(projector_model & model) {
+    for (auto & it : model.graphs) {
+        ggml_backend_buffer_free(it.second.buf);
+        ggml_free(it.second.ctx);
+    }
+    model.graphs.clear();
     if (model.ctx_w) ggml_free(model.ctx_w);
     if (model.buf_w) ggml_backend_buffer_free(model.buf_w);
     if (model.backend) ggml_backend_free(model.backend);
@@ -1661,44 +1671,43 @@ std::vector<float> projector_forward(projector_model & model, const float * inpu
         return {};
     }
     
-    size_t ctx_size = ggml_tensor_overhead() * 10 + ggml_graph_overhead();
-    struct ggml_init_params params = {
-        /*.mem_size   = */ ctx_size,
-        /*.mem_buffer = */ nullptr,
-        /*.no_alloc   = */ true,
-    };
-    struct ggml_context * ctx = ggml_init(params);
-    
-    struct ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, in_dim, n_tokens);
-    ggml_set_name(input, "input");
-    ggml_set_input(input);
-    
-    struct ggml_cgraph * gf = projector_build_graph(model, ctx, input);
-    
-    ggml_backend_buffer_t buf_compute = ggml_backend_alloc_ctx_tensors(ctx, model.backend);
-    if (!buf_compute) {
-        LOG_ERR("Projector: failed to allocate compute buffer\n");
-        ggml_free(ctx);
-        return {};
+    projector_model::graph & g = model.graphs[n_tokens];
+    if (!g.gf) {
+        size_t ctx_size = ggml_tensor_overhead() * 10 + ggml_graph_overhead();
+        struct ggml_init_params params = {
+            /*.mem_size   = */ ctx_size,
+            /*.mem_buffer = */ nullptr,
+            /*.no_alloc   = */ true,
+        };
+        g.ctx = ggml_init(params);
+
+        g.input = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, in_dim, n_tokens);
+        ggml_set_name(g.input, "input");
+        ggml_set_input(g.input);
+
+        g.gf     = projector_build_graph(model, g.ctx, g.input);
+        g.output = ggml_graph_node(g.gf, ggml_graph_n_nodes(g.gf) - 1);
+
+        g.buf = ggml_backend_alloc_ctx_tensors(g.ctx, model.backend);
+        if (!g.buf) {
+            LOG_ERR("Projector: failed to allocate compute buffer\n");
+            ggml_free(g.ctx);
+            model.graphs.erase(n_tokens);
+            return {};
+        }
     }
-    
-    ggml_backend_tensor_set(input, input_data, 0, n_tokens * in_dim * sizeof(float));
-    
-    enum ggml_status status = ggml_backend_graph_compute(model.backend, gf);
+
+    ggml_backend_tensor_set(g.input, input_data, 0, n_tokens * in_dim * sizeof(float));
+
+    enum ggml_status status = ggml_backend_graph_compute(model.backend, g.gf);
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("Projector: graph compute failed with status %d\n", (int)status);
-        ggml_backend_buffer_free(buf_compute);
-        ggml_free(ctx);
         return {};
     }
-    
-    struct ggml_tensor * output = ggml_graph_node(gf, ggml_graph_n_nodes(gf) - 1);
+
     std::vector<float> result(n_tokens * out_dim);
-    ggml_backend_tensor_get(output, result.data(), 0, n_tokens * out_dim * sizeof(float));
-    
-    ggml_backend_buffer_free(buf_compute);
-    ggml_free(ctx);
-    
+    ggml_backend_tensor_get(g.output, result.data(), 0, n_tokens * out_dim * sizeof(float));
+
     return result;
 }
 // ==============================================================================

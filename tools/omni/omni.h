@@ -3,6 +3,7 @@
 #include "tts-condition-graph.h"
 
 #include <thread>
+#include <map>
 #include <memory>
 #include <vector>
 #include <string>
@@ -146,6 +147,16 @@ struct projector_model {
     ggml_backend_t backend = nullptr;
     ggml_backend_buffer_type_t buf_type = nullptr;
     bool initialized = false;
+
+    // forward graph and its buffer for each input length, built on first use
+    struct graph {
+        struct ggml_context * ctx    = nullptr;
+        struct ggml_cgraph *  gf     = nullptr;
+        struct ggml_tensor *  input  = nullptr;
+        struct ggml_tensor *  output = nullptr;
+        ggml_backend_buffer_t buf    = nullptr;
+    };
+    std::map<int, graph> graphs;
 };
 
 // ============================================================================
