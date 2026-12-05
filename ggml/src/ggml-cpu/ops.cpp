@@ -8914,20 +8914,22 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
         const int64_t partial_stride = nth * partial_size;
 
-        // work item i = (kv chunk i / neq2, q head i % neq2), taken dynamically: the fast and the slow cores and the
-        // masked tail of the last chunks share the work. The reduction reads only chunks that start below nek1.
+        // work item i = (kv chunk i / nek2, kv head i % nek2) with its rk2 q heads, which read the same K and V rows,
+        // taken dynamically: the fast and the slow cores and the masked tail of the last chunks share the work.
+        // The reduction reads only chunks that start below nek1.
+        const int64_t rk2 = neq2 / nek2;
         if (ith == 0) {
             ggml_threadpool_chunk_set(params->threadpool, nth);
         }
         ggml_barrier(params->threadpool);
 
-        for (int64_t item = ith; item < nth * neq2; item = ggml_threadpool_chunk_add(params->threadpool, 1)) {
-            const int64_t chunk    = item / neq2;
-            const int64_t q_head   = item % neq2;
+        for (int64_t item = ith; item < nth * nek2; item = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+            const int64_t chunk    = item / nek2;
+            const int64_t q_head   = (item % nek2) * rk2;
             const int64_t ic_start = chunk * chunk_size;
             if (ic_start < nek1) {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-                    params, dst, q_head, q_head + 1, ic_start, std::min(ic_start + chunk_size, nek1),
+                    params, dst, q_head, q_head + rk2, ic_start, std::min(ic_start + chunk_size, nek1),
                     partials_base + chunk * partial_size, partial_stride);
             }
         }
