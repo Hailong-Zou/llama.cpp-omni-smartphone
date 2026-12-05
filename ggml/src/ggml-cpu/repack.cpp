@@ -15,6 +15,8 @@
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
+#include <algorithm>
+#include <vector>
 
 #include "repack.h"
 
@@ -4308,15 +4310,15 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
         }
 
-        // disable for NUMA
-        const bool disable_chunking = ggml_is_numa();
-
-        // 4x chunks per thread
+        // Guided schedule: a chunk takes max(64, remaining rows / (2 * nth)) rows. The first chunks are long sequential
+        // streams; the short ones at the end let the fast and the slow cores finish together.
         const int64_t nr0 = ggml_nrows(op->src[0]);
-
-        int     nth_scaled  = nth * 4;
-        int64_t chunk_size0 = (nr0 + nth_scaled - 1) / nth_scaled;
-        int64_t nchunk0     = (nr0 + chunk_size0 - 1) / chunk_size0;
+        std::vector<int64_t> chunk_start;  // chunk c: rows [chunk_start[c], chunk_start[c + 1])
+        for (int64_t start = 0; start < nr0; start += (std::max<int64_t>(64, (nr0 - start) / (2 * nth)) + NB_COLS - 1) / NB_COLS * NB_COLS) {
+            chunk_start.push_back(start);
+        }
+        chunk_start.push_back(nr0);
+        const int64_t nchunk0 = (int64_t) chunk_start.size() - 1;
 
         // src1 is chunked only by full planes.
         // When we flatten we need to address dimensions not multiple of the q8 INTER_SIZE
@@ -4324,25 +4326,6 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         // nchunk1 = ne12 also avoids messing the chunking for models with no 3d tensors
         // to avoid affecting their performance
         int64_t nchunk1 = ne12;
-
-        // Ensure minimum chunk size to avoid alignment issues with high thread counts
-        // Minimum chunk size should be at least NB_COLS to prevent overlapping chunks after alignment
-        const int64_t min_chunk_size = NB_COLS;
-        if (nchunk0 > 0 && (nr0 / nchunk0) < min_chunk_size && nr0 >= min_chunk_size) {
-            nchunk0 = (nr0 + min_chunk_size - 1) / min_chunk_size;
-        }
-
-        int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-        // Only increase nchunk0 to nth if it won't make chunks too small
-        if (nth == 1 || ((nchunk0 < nth || disable_chunking) && (nr0 + nth - 1) / nth >= min_chunk_size)) {
-            nchunk0 = nth;
-            dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-        }
-
-        // Ensure nchunk doesn't exceed the number of rows divided by minimum chunk size
-        // This prevents creating too many tiny chunks that could overlap after alignment
-        const int64_t max_nchunk = (nr0 + min_chunk_size - 1) / min_chunk_size;
-        nchunk0                  = MIN(nchunk0, max_nchunk);
 
         if (ith == 0) {
             // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
@@ -4358,24 +4341,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             const int64_t ith0 = current_chunk % nchunk0;
             const int64_t ith1 = current_chunk / nchunk0;
 
-            int64_t src0_start = dr0 * ith0;
-            int64_t src0_end   = MIN(src0_start + dr0, nr0);
+            const int64_t src0_start = chunk_start[ith0];
+            const int64_t src0_end   = MIN(chunk_start[ith0 + 1], ne01);
 
             // full-plane range for src1
             int64_t src1_start = ith1 * ne11;
             int64_t src1_end = (ith1 + 1) * ne11;
-
-            // Align boundaries to NB_COLS - round up to ensure all data is included
-            // The chunk size limiting above ensures chunks are large enough to prevent overlaps
-            src0_start = (src0_start % NB_COLS) ? src0_start + NB_COLS - (src0_start % NB_COLS) : src0_start;
-            src0_end   = (src0_end % NB_COLS) ? src0_end + NB_COLS - (src0_end % NB_COLS) : src0_end;
-            src0_end   = MIN(src0_end, ne01);
-
-            // Make sure current plane is the last one before exiting
-            if (src0_start >= src0_end) {
-                current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
-                continue;
-            }
 
             forward_mul_mat_one_chunk(params, dst, src0_start, src0_end, src1_start, src1_end);
 
