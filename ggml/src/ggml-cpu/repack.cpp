@@ -4304,9 +4304,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                                                             (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
             }
 
-            const int64_t i11_processed = ne11 - ne11 % 4;
-            for (int64_t i11 = i11_processed + ith; i11 < ne11; i11 += nth) {
-                from_float((float *) (data_ptr + i11 * nb11), (void *) (wdata_ptr + i11 * nbw1), ne10);
+            // the rows left (the one row of a decode step): every thread quantizes a part of the blocks of each row
+            const int64_t blck = ggml_blck_size(PARAM_TYPE);
+            const int64_t b0   = ne10 / blck * ith / nth;
+            const int64_t b1   = ne10 / blck * (ith + 1) / nth;
+            for (int64_t i11 = ne11 - ne11 % 4; i11 < ne11; i11++) {
+                from_float((float *) (data_ptr + i11 * nb11) + b0 * blck,
+                           (void *) (wdata_ptr + i11 * nbw1 + b0 * ggml_type_size(PARAM_TYPE)), (b1 - b0) * blck);
             }
         }
 
