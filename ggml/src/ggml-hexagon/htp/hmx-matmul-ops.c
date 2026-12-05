@@ -686,12 +686,11 @@ static void dequantize_x4x2_worker_loop_q8_0(unsigned int n, unsigned int i, voi
     }
 }
 
-static void dequantize_x4x2_weight_chunk_to_fp16_tiles(
-        struct htp_context *ctx, __fp16 *vtcm_dst,
+static void dequantize_x4x2_state_init(
+        x4x2_dequantize_state_t *state, struct htp_context *ctx, __fp16 *vtcm_dst,
         const void *vtcm_src, int n_cols, int k_block,
         size_t row_stride, int weight_type,
-        int n_k_tiles, struct fastdiv_values n_k_tiles_div,
-        worker_callback_t dequant_worker_fn) {
+        int n_k_tiles, struct fastdiv_values n_k_tiles_div) {
 
     assert(n_cols  % HMX_FP16_TILE_N_COLS == 0);
     assert(k_block % HMX_FP16_TILE_N_COLS == 0);
@@ -701,20 +700,17 @@ static void dequantize_x4x2_weight_chunk_to_fp16_tiles(
 
     size_t n_tiles_per_task = hmx_ceil_div(n_tot_tiles, ctx->n_threads);
 
-    x4x2_dequantize_state_t state;
-    state.n_tasks          = (n_tot_tiles + n_tiles_per_task - 1) / n_tiles_per_task;
-    state.n_tot_tiles      = n_tot_tiles;
-    state.n_tiles_per_task = n_tiles_per_task;
-    state.dst              = vtcm_dst;
-    state.src              = (const uint8_t *)vtcm_src;
-    state.n_cols           = n_cols;
-    state.k_block          = k_block;
-    state.row_stride       = row_stride;
-    state.weight_type      = weight_type;
-    state.n_k_tiles        = n_k_tiles;
-    state.n_k_tiles_div    = n_k_tiles_div;
-
-    worker_pool_run_func(ctx->worker_pool, dequant_worker_fn, &state, ctx->n_threads);
+    state->n_tasks          = (n_tot_tiles + n_tiles_per_task - 1) / n_tiles_per_task;
+    state->n_tot_tiles      = n_tot_tiles;
+    state->n_tiles_per_task = n_tiles_per_task;
+    state->dst              = vtcm_dst;
+    state->src              = (const uint8_t *)vtcm_src;
+    state->n_cols           = n_cols;
+    state->k_block          = k_block;
+    state->row_stride       = row_stride;
+    state->weight_type      = weight_type;
+    state->n_k_tiles        = n_k_tiles;
+    state->n_k_tiles_div    = n_k_tiles_div;
 }
 
 // --- End x4x2 dequantizers ---
@@ -981,11 +977,37 @@ static void hmx_q_chunk_half_dma_push(struct htp_context *ctx, uint8_t *vtcm_qwe
     }
 }
 
+// D of an output chunk: its tiles as F32 rows in VTCM (HVX), then by DMA to DDR
+typedef struct {
+    output_transpose_state_t ost;
+    float                   *dst;
+    size_t                   dst_stride;  // bytes
+} hmx_q_out_t;
+
+static void hmx_q_out_dma_push(struct htp_context *ctx, const hmx_q_out_t *out) {
+    dma_queue_push(ctx->dma[0], dma_make_ptr(out->dst, out->ost.dst), out->dst_stride, out->ost.n * sizeof(float),
+                   out->ost.n_cols * sizeof(float), out->ost.n_rows);
+}
+
+typedef struct {
+    const output_transpose_state_t *ost;
+    x4x2_dequantize_state_t        *dq;
+    worker_callback_t               dq_fn;
+} hmx_q_out_dequant_t;
+
+static void hmx_q_out_dequant_worker_fn(unsigned int n, unsigned int i, void *data) {
+    hmx_q_out_dequant_t *st = (hmx_q_out_dequant_t *) data;
+    transfer_output_transposed_worker_fn(n, i, (void *) st->ost);
+    st->dq_fn(n, i, st->dq);
+}
+
 // B_j: wait for and dequantize each half of weight chunk j, then load the same half of chunk j + 1 into the
-// freed rows of the Q buffer, so the weight DMA overlaps the dequantization
+// freed rows of the Q buffer, so the weight DMA overlaps the dequantization. D of an earlier output chunk (out, if
+// any) shares the dispatch of the first half, and its DMA goes into the queue after the second half of chunk j.
 static void hmx_q_dequant_chunk(struct htp_context *ctx, __fp16 *vtcm_dst, uint8_t *vtcm_qweight, const uint8_t *weight,
                                 size_t row_stride, int n, int n_chunk_n_cols, int j, int k, int weight_type,
-                                int n_k_tiles, struct fastdiv_values n_k_tiles_div, worker_callback_t dequant_worker_fn) {
+                                int n_k_tiles, struct fastdiv_values n_k_tiles_div, worker_callback_t dequant_worker_fn,
+                                const hmx_q_out_t *out) {
     const int n_chunk_cnt = hmx_ceil_div(n, n_chunk_n_cols);
     for (int h = 0; h < 2; ++h) {
         int c0, c1;
@@ -994,8 +1016,16 @@ static void hmx_q_dequant_chunk(struct htp_context *ctx, __fp16 *vtcm_dst, uint8
             continue;
         }
         dma_queue_pop(ctx->dma[0]);
-        dequantize_x4x2_weight_chunk_to_fp16_tiles(ctx, vtcm_dst + c0 * k, vtcm_qweight + c0 * row_stride, c1 - c0, k,
-                                                   row_stride, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
+        x4x2_dequantize_state_t state;
+        dequantize_x4x2_state_init(&state, ctx, vtcm_dst + c0 * k, vtcm_qweight + c0 * row_stride, c1 - c0, k, row_stride,
+                                   weight_type, n_k_tiles, n_k_tiles_div);
+        if (h == 0 && out) {
+            hmx_q_out_dequant_t st = { &out->ost, &state, dequant_worker_fn };
+            worker_pool_run_func(ctx->worker_pool, hmx_q_out_dequant_worker_fn, &st, ctx->n_threads);
+            hmx_q_out_dma_push(ctx, out);
+        } else {
+            worker_pool_run_func(ctx->worker_pool, dequant_worker_fn, &state, ctx->n_threads);
+        }
         if (j + 1 < n_chunk_cnt) {
             hmx_q_chunk_half_dma_push(ctx, vtcm_qweight, weight, row_stride, n, n_chunk_n_cols, j + 1, h);
         }
@@ -1135,7 +1165,7 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
         // prologue: B0 (with A1), submit C0 (async), B1 (with A2, overlaps C0)
         {
             hmx_q_dequant_chunk(ctx, vtcm_weight_bufs[0], vtcm_qweight, permuted_weight, row_stride, n, n_chunk_n_cols, 0,
-                                k, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
+                                k, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn, NULL);
 
             // submit C0 (non-blocking — HMX worker executes in parallel)
             hmx_matmul_job_init(&job_slots[0], (__fp16 *) vtcm_output_bufs[0], (__fp16 *) vtcm_weight_bufs[0],
@@ -1147,7 +1177,7 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
             // B1: (runs in parallel with C0 on HMX worker)
             if (1 < n_chunk_cnt) {
                 hmx_q_dequant_chunk(ctx, vtcm_weight_bufs[1], vtcm_qweight, permuted_weight, row_stride, n, n_chunk_n_cols,
-                                    1, k, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
+                                    1, k, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn, NULL);
             }
         }
 
@@ -1174,21 +1204,24 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job_slots[(i + 1) % 2]));
             }
 
-            // D_i: the output as F32 rows in VTCM (multi-thread HVX, parallel with C_{i+1}), then by DMA to DDR. The DMA of
-            // D_{i-1} is done and is the oldest entry of the queue (pushed before the weight halves of B_{i+1}).
+            // D_i: the output as F32 rows in VTCM, then by DMA to DDR, with B_{i+2} (multi-thread HVX, parallel with
+            // C_{i+1}). The DMA of D_{i-1} is done and is the oldest entry of the queue.
             if (i > 0) {
                 dma_queue_pop(ctx->dma[0]);
             }
-            output_transpose_state_t ost = { (const __fp16 *) vtcm_output_bufs[i % 2], vtcm_out_stage, vtcm_out_rows,
-                                             (int) n_rows, (int) n_cols, (int) n_cols, 1, 0, 0 };
-            worker_pool_run_func(ctx->worker_pool, transfer_output_transposed_worker_fn, &ost, ctx->n_threads);
-            dma_queue_push(ctx->dma[0], dma_make_ptr(dst + (mr * n + nc), vtcm_out_rows), n * sizeof(float),
-                           n_cols * sizeof(float), n_cols * sizeof(float), n_rows);
-
-            // B_{i+2}: (multi-thread HVX, parallel with C_{i+1})
+            const hmx_q_out_t out = {
+                { (const __fp16 *) vtcm_output_bufs[i % 2], vtcm_out_stage, vtcm_out_rows, (int) n_rows, (int) n_cols,
+                  (int) n_cols, 1, 0, 0 },
+                dst + (mr * n + nc), n * sizeof(float)
+            };
             if (i + 2 < n_chunk_cnt) {
                 hmx_q_dequant_chunk(ctx, vtcm_weight_bufs[(i + 2) % 2], vtcm_qweight, permuted_weight, row_stride, n,
-                                    n_chunk_n_cols, i + 2, k, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
+                                    n_chunk_n_cols, i + 2, k, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn,
+                                    &out);
+            } else {
+                worker_pool_run_func(ctx->worker_pool, transfer_output_transposed_worker_fn, (void *) &out.ost,
+                                     ctx->n_threads);
+                hmx_q_out_dma_push(ctx, &out);
             }
         }
         dma_queue_pop(ctx->dma[0]);  // D of the last chunk
