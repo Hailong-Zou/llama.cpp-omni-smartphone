@@ -1297,6 +1297,116 @@ static __attribute__((noinline)) void fa_build_d_diag_inv_l(struct hmx_fa_contex
     }
 }
 
+// The masked softmax with the F32 exp table (the LLM attention), laid out as fa_softmax_thread_exp2: 4 rows per step
+// on the HMX tile layout (a vector holds a row pair, interleaved per column), no row buffers. The mask rows are
+// interleaved to match; the masked S goes back into the S tiles for the exp pass, the gathers write P straight into
+// the P tiles, and the row sums are in qf32 as in fa_softmax_thread. kv_rows is a multiple of 64 (an LLM KV cache
+// length is padded to 256), n_rows_g a multiple of 4.
+static void fa_softmax_thread_lut(unsigned int n, unsigned int i, void * data) {
+    fa_softmax_args_t *     args  = (fa_softmax_args_t *) data;
+    struct hmx_fa_context * factx = args->factx;
+
+    const size_t n_rows_g = args->n_rows_g;
+    const size_t Bc       = args->Bc;
+    const size_t G        = args->G;
+    const size_t n_vec    = args->kv_rows / 64;
+
+    const size_t rows_per_t = hex_align_up(hmx_ceil_div(n_rows_g, n), 4);
+    const size_t row_start  = i * rows_per_t;
+    const size_t row_end    = hex_smin(row_start + rows_per_t, n_rows_g);
+
+    const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0: mask values below it are -inf
+    const size_t     dual        = HMX_FP16_TILE_N_ELMS * 2 * sizeof(__fp16) / sizeof(HVX_Vector);
+    const size_t     lut         = (size_t) factx->vtcm_exp_lut;
+
+    for (size_t r = row_start; r < row_end; r += 4) {
+        const size_t     r_vec_idx = r / 64;
+        const int        r_vec_off = r % 64;
+        const HVX_Vector m_prev_v  = factx->vtcm_m_vec[r_vec_idx];
+
+        // rows r .. r+3 are the vector pairs r1/2 and r1/2+1 of the dual tiles of row block r / 32: s[0] / s[16] are
+        // rows r, r+1 of columns 0-31 / 32-63 of a 64-column chunk, s[1] / s[17] rows r+2, r+3
+        const int          r0     = r / HMX_FP16_TILE_N_ROWS;
+        const int          r1     = r % HMX_FP16_TILE_N_ROWS;
+        HVX_Vector *       s_base = (HVX_Vector *) (factx->vtcm_s_tiles + r0 * HMX_FP16_TILE_N_ROWS * Bc) + r1 / 2;
+        HVX_Vector *       p_base = (HVX_Vector *) (factx->vtcm_p_tiles + r0 * HMX_FP16_TILE_N_ROWS * Bc) + r1 / 2;
+        const HVX_Vector * mk0    = (const HVX_Vector *) (args->mask_vtcm + (r + 0) / G * args->mask_vtcm_row_stride);
+        const HVX_Vector * mk1    = (const HVX_Vector *) (args->mask_vtcm + (r + 1) / G * args->mask_vtcm_row_stride);
+        const HVX_Vector * mk2    = (const HVX_Vector *) (args->mask_vtcm + (r + 2) / G * args->mask_vtcm_row_stride);
+        const HVX_Vector * mk3    = (const HVX_Vector *) (args->mask_vtcm + (r + 3) / G * args->mask_vtcm_row_stride);
+
+        // S + mask (-inf where the mask is below -16), back into S; the row max keeps the lane parity
+        HVX_Vector mxa = v_neg_inf, mxb = v_neg_inf;
+        for (size_t ci = 0; ci < n_vec; ++ci) {
+            HVX_Vector *         sp  = s_base + ci * dual;
+            const HVX_VectorPair mab = Q6_W_vshuff_VVR(mk1[ci], mk0[ci], -2);
+            const HVX_VectorPair mcd = Q6_W_vshuff_VVR(mk3[ci], mk2[ci], -2);
+            const HVX_Vector     ma = Q6_V_lo_W(mab), mb = Q6_V_hi_W(mab), mc = Q6_V_lo_W(mcd), md = Q6_V_hi_W(mcd);
+            const HVX_Vector sa = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(ma, v_threshold), hvx_vec_add_f16_f16(sp[0], ma), v_neg_inf);
+            const HVX_Vector sb = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(mb, v_threshold), hvx_vec_add_f16_f16(sp[16], mb), v_neg_inf);
+            const HVX_Vector sc = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(mc, v_threshold), hvx_vec_add_f16_f16(sp[1], mc), v_neg_inf);
+            const HVX_Vector sd = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(md, v_threshold), hvx_vec_add_f16_f16(sp[17], md), v_neg_inf);
+            sp[0]  = sa;
+            sp[16] = sb;
+            sp[1]  = sc;
+            sp[17] = sd;
+            mxa = Q6_Vhf_vmax_VhfVhf(mxa, Q6_Vhf_vmax_VhfVhf(sa, sb));
+            mxb = Q6_Vhf_vmax_VhfVhf(mxb, Q6_Vhf_vmax_VhfVhf(sc, sd));
+        }
+        for (int w = 4; w < 128; w <<= 1) {
+            mxa = Q6_Vhf_vmax_VhfVhf(mxa, Q6_V_vror_VR(mxa, w));
+            mxb = Q6_Vhf_vmax_VhfVhf(mxb, Q6_V_vror_VR(mxb, w));
+        }
+
+        // m_new = max(m_prev, rowmax), as splats, interleaved as the rows
+        const HVX_Vector m0 = Q6_Vhf_vmax_VhfVhf(hvx_vec_repl_f16(Q6_V_vror_VR(m_prev_v, (r_vec_off + 0) * 2)), hvx_vec_repl_f16(mxa));
+        const HVX_Vector m1 = Q6_Vhf_vmax_VhfVhf(hvx_vec_repl_f16(Q6_V_vror_VR(m_prev_v, (r_vec_off + 1) * 2)), hvx_vec_repl_f16(Q6_V_vror_VR(mxa, 2)));
+        const HVX_Vector m2 = Q6_Vhf_vmax_VhfVhf(hvx_vec_repl_f16(Q6_V_vror_VR(m_prev_v, (r_vec_off + 2) * 2)), hvx_vec_repl_f16(mxb));
+        const HVX_Vector m3 = Q6_Vhf_vmax_VhfVhf(hvx_vec_repl_f16(Q6_V_vror_VR(m_prev_v, (r_vec_off + 3) * 2)), hvx_vec_repl_f16(Q6_V_vror_VR(mxb, 2)));
+        const HVX_Vector m01 = Q6_V_lo_W(Q6_W_vshuff_VVR(m1, m0, -2));
+        const HVX_Vector m23 = Q6_V_lo_W(Q6_W_vshuff_VVR(m3, m2, -2));
+
+        // P = exp(S - m_new) from the table (see fa_exp_lut_thread), gathered into the P tiles
+        for (size_t ci = 0; ci < n_vec; ++ci) {
+            const HVX_Vector * sp = s_base + ci * dual;
+            HVX_Vector *       pp = p_base + ci * dual;
+            Q6_vgather_ARMVh(&pp[0], lut, 65535, Q6_Vh_vasl_VhR(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(sp[0], m01)), 1));
+            Q6_vgather_ARMVh(&pp[16], lut, 65535, Q6_Vh_vasl_VhR(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(sp[16], m01)), 1));
+            Q6_vgather_ARMVh(&pp[1], lut, 65535, Q6_Vh_vasl_VhR(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(sp[1], m23)), 1));
+            Q6_vgather_ARMVh(&pp[17], lut, 65535, Q6_Vh_vasl_VhR(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(sp[17], m23)), 1));
+        }
+
+        // row sums in qf32: the widening conversion puts the even lanes (rows r, r+2) in lo, the odd ones in hi
+        HVX_Vector sum0 = Q6_V_vzero(), sum1 = Q6_V_vzero(), sum2 = Q6_V_vzero(), sum3 = Q6_V_vzero();
+        for (size_t ci = 0; ci < n_vec; ++ci) {
+            const HVX_Vector *   pp = p_base + ci * dual;
+            const HVX_VectorPair pa = hvx_vec_f16_to_f32_shuff(pp[0]);
+            const HVX_VectorPair pb = hvx_vec_f16_to_f32_shuff(pp[16]);
+            const HVX_VectorPair pc = hvx_vec_f16_to_f32_shuff(pp[1]);
+            const HVX_VectorPair pd = hvx_vec_f16_to_f32_shuff(pp[17]);
+            sum0 = Q6_Vqf32_vadd_Vqf32Vqf32(sum0, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(pa), Q6_V_lo_W(pb)));
+            sum1 = Q6_Vqf32_vadd_Vqf32Vqf32(sum1, Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(pa), Q6_V_hi_W(pb)));
+            sum2 = Q6_Vqf32_vadd_Vqf32Vqf32(sum2, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(pc), Q6_V_lo_W(pd)));
+            sum3 = Q6_Vqf32_vadd_Vqf32Vqf32(sum3, Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(pc), Q6_V_hi_W(pd)));
+        }
+        const HVX_Vector l0 = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum0));
+        const HVX_Vector l1 = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum1));
+        const HVX_Vector l2 = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum2));
+        const HVX_Vector l3 = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum3));
+
+        // lane j of [x0, x1, x2, x3, x0, ...] is x(j % 4): lanes r_vec_off .. r_vec_off + 3 are rows r .. r+3
+        const HVX_Vector rowmax_acc_v = Q6_V_lo_W(Q6_W_vshuff_VVR(m23, m01, -4));
+        const HVX_Vector l01 = Q6_V_lo_W(Q6_W_vshuff_VVR(hvx_vec_f32_to_f16(l1, l1), hvx_vec_f32_to_f16(l0, l0), -2));
+        const HVX_Vector l23 = Q6_V_lo_W(Q6_W_vshuff_VVR(hvx_vec_f32_to_f16(l3, l3), hvx_vec_f32_to_f16(l2, l2), -2));
+        const HVX_Vector rowsum_acc_v = Q6_V_lo_W(Q6_W_vshuff_VVR(l23, l01, -4));
+
+        const HVX_VectorPred q_lanes = Q6_Q_and_QQn(Q6_Q_vsetq2_R((r_vec_off + 4) * 2), Q6_Q_vsetq_R(r_vec_off * 2));
+        Q6_vmem_QRIV(q_lanes, &factx->vtcm_s_rowmax[r_vec_idx], rowmax_acc_v);
+        Q6_vmem_QRIV(q_lanes, &factx->vtcm_p_rowsum[r_vec_idx], rowsum_acc_v);
+    }
+}
+
 // The exp of the F32 softmax path, rounded to fp16, depends only on its fp16 argument, which is <= 0: entry k is the
 // value for the argument 0x8000 | k (the gather offset of an argument is its bits << 1), computed as that path did
 static void fa_exp_lut_thread(unsigned int n, unsigned int i, void * data) {
@@ -1321,8 +1431,11 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
     const size_t n_row_vec_cnt = hmx_ceil_div(sargs->n_rows_g, 64);
 
     const bool fast = factx->exp2_hf && !sargs->mask && !sargs->has_alibi && factx->logit_softcap == 0.0f;
-    worker_callback_t fn = fast ? fa_softmax_thread_exp2 : fa_softmax_thread;
-    const size_t n_units = fast ? hmx_ceil_div(sargs->n_rows_g, 4) : n_row_vec_cnt;
+    // the masked F32 softmax with the mask in VTCM and whole 64-column vectors (the LLM attention)
+    const bool lut  = !factx->exp2_hf && sargs->mask_vtcm && sargs->kv_rows % 64 == 0 && !sargs->has_alibi &&
+                     factx->logit_softcap == 0.0f;
+    worker_callback_t fn = fast ? fa_softmax_thread_exp2 : lut ? fa_softmax_thread_lut : fa_softmax_thread;
+    const size_t n_units = fast || lut ? hmx_ceil_div(sargs->n_rows_g, 4) : n_row_vec_cnt;
     if (factx->n_threads > 1 && n_units >= 2) {
         uint32_t n_use = (uint32_t) hex_smin((size_t) factx->n_threads, n_units);
         worker_pool_run_func(wp, fn, sargs, n_use);
