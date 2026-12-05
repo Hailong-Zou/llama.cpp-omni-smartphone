@@ -1037,7 +1037,7 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
 
     // Pipeline = 4-stage DMA→dequant→HMX→store with HMX worker overlap.
     const size_t size_per_n  = row_stride + 2 * vec_dot_size + ctx->n_threads * HMX_FP16_TILE_N_ROWS * sizeof(__fp16);  // Q + S0 + S1 (dequant bufs) + output stage
-    const size_t size_per_mn = 2 * sizeof(__fp16);             // O x 2 (output double buffer)
+    const size_t size_per_mn = 2 * sizeof(__fp16) + sizeof(float);  // O x 2 (output double buffer) + F32 output rows
 
     size_t m_chunk_n_rows = 0, n_chunk_n_cols = 0;
     if (hmx_compute_chunks(vtcm_budget, /*overhead=*/256 + 7 * HMX_FP16_TILE_SIZE, size_per_n, /*per_m=*/vec_dot_size, size_per_mn,
@@ -1066,6 +1066,7 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
     void    *vtcm_scratch2   = scratch2_size ? vtcm_seq_alloc(&vtcm_ptr, scratch2_size) : NULL;
     __fp16  *vtcm_scales     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 256);
     void    *vtcm_out_stage  = vtcm_seq_alloc(&vtcm_ptr, ctx->n_threads * n_chunk_n_cols * HMX_FP16_TILE_N_ROWS * sizeof(__fp16));
+    float   *vtcm_out_rows   = (float *) vtcm_seq_alloc(&vtcm_ptr, m_chunk_n_rows * n_chunk_n_cols * sizeof(float));
 
     vtcm_used = vtcm_ptr - (uint8_t *) ctx->vtcm_base;
     if (vtcm_used > vtcm_budget) {
@@ -1173,11 +1174,16 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job_slots[(i + 1) % 2]));
             }
 
-            // D_i: store output (multi-thread HVX, parallel with C_{i+1})
-            float *output_chunk = dst + (mr * n + nc);
-            output_transpose_state_t ost = { (const __fp16 *) vtcm_output_bufs[i % 2], vtcm_out_stage, output_chunk,
-                                             (int) n_rows, (int) n_cols, n, 1, 0, 0 };
+            // D_i: the output as F32 rows in VTCM (multi-thread HVX, parallel with C_{i+1}), then by DMA to DDR. The DMA of
+            // D_{i-1} is done and is the oldest entry of the queue (pushed before the weight halves of B_{i+1}).
+            if (i > 0) {
+                dma_queue_pop(ctx->dma[0]);
+            }
+            output_transpose_state_t ost = { (const __fp16 *) vtcm_output_bufs[i % 2], vtcm_out_stage, vtcm_out_rows,
+                                             (int) n_rows, (int) n_cols, (int) n_cols, 1, 0, 0 };
             worker_pool_run_func(ctx->worker_pool, transfer_output_transposed_worker_fn, &ost, ctx->n_threads);
+            dma_queue_push(ctx->dma[0], dma_make_ptr(dst + (mr * n + nc), vtcm_out_rows), n * sizeof(float),
+                           n_cols * sizeof(float), n_cols * sizeof(float), n_rows);
 
             // B_{i+2}: (multi-thread HVX, parallel with C_{i+1})
             if (i + 2 < n_chunk_cnt) {
@@ -1185,6 +1191,7 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
                                     n_chunk_n_cols, i + 2, k, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn);
             }
         }
+        dma_queue_pop(ctx->dma[0]);  // D of the last chunk
     }
 
     hmx_queue_suspend(ctx->hmx_queue);
