@@ -204,39 +204,6 @@ static inline HVX_Vector dequantize_x4x2_q4_0_group_hvx(const uint8_t *packed_32
     return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_hf, v_scales));
 }
 
-// Batch-dequantize 4 contiguous x4x2 Q4_0 groups (4x32 = 128 packed bytes) using
-// full HVX vector width.
-// Output: vector_x2 each hold 32 FP16 values in the first 64 bytes.
-static inline HVX_Vector_x2 dequantize_x4x2_q4_0_x4groups_hvx(
-            const uint8_t *packed_128, bool upper_nibbles,
-            const __fp16 *scales_4, const HVX_Vector vlut_cvt) {
-    (void)vlut_cvt;
-    HVX_Vector vq = hvx_vmemu(packed_128);
-    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
-    const HVX_Vector i8 = Q6_Vb_vsplat_R(8);
-    HVX_Vector v_quants = Q6_Vub_vlsr_VubR(vq, 4 * upper_nibbles);
-    v_quants = Q6_V_vand_VV(v_quants, mask_h4);
-
-    HVX_Vector v_int8 = Q6_Vb_vsub_VbVb(v_quants, i8);
-
-    HVX_VectorPair vp_int16 = Q6_Wh_vunpack_Vb(v_int8);
-    HVX_Vector v_lo = Q6_V_lo_W(vp_int16);
-    HVX_Vector v_hi = Q6_V_hi_W(vp_int16);
-
-    v_lo = Q6_Vhf_equals_Vh(v_lo);
-    v_hi = Q6_Vhf_equals_Vh(v_hi);
-
-    HVX_Vector vscale = hvx_vmemu(scales_4);
-    HVX_Vector v_sc01 = hvx_vec_repl_2x_f16(vscale);
-    HVX_Vector v_sc23 = hvx_vec_repl_2x_f16(Q6_V_vror_VR(vscale, 4));
-
-    v_lo = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_lo, v_sc01));
-    v_hi = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_hi, v_sc23));
-
-    HVX_Vector_x2 r = { v_lo, v_hi };
-    return r;
-}
-
 static inline HVX_Vector dequantize_x4x2_q4_1_group_hvx(const uint8_t *packed_32, bool upper_nibbles, const __fp16 *scale_offset, const HVX_Vector vlut_cvt) {
     (void)vlut_cvt;
     HVX_Vector vq = hvx_vmemu(packed_32);
@@ -457,7 +424,47 @@ static inline void dequantize_x4x2_##helper_prefix##_x4_rows(                   
     }                                                                                                          \
 }
 
-DEFINE_DEQUANTIZE_Q4_X4_ROWS(q4_0)
+// Q4_0 batch-4 step: the bytes of a row pair are interleaved before the nibbles are unpacked, so each tile vector
+// holds one block of each row (row pairs interleaved per k); its scale vector is word j of the interleaved row-pair
+// scales, broadcast with vdelta (control of word 0 with every byte position xor-ed by 4 j)
+static inline void dequantize_x4x2_q4_0_x4_rows(
+        const uint8_t *restrict src, size_t row_stride, unsigned packed_off, unsigned scale_off, bool upper,
+        const HVX_Vector vlut_cvt, HVX_Vector *restrict t0, HVX_Vector *restrict t1, HVX_Vector *restrict t2,
+        HVX_Vector *restrict t3) {
+    (void) vlut_cvt;
+    static const uint8_t __attribute__((aligned(128))) repl_w0[128] = {
+        0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x20, 0x20, 0x20, 0x20, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x40, 0x40, 0x40, 0x40, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x20, 0x20, 0x20, 0x20, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+    };
+    const HVX_Vector c0      = hvx_vmem(repl_w0);
+    const HVX_Vector c1      = Q6_V_vdelta_VV(c0, Q6_Vb_vsplat_R(4));
+    const HVX_Vector c2      = Q6_V_vdelta_VV(c0, Q6_Vb_vsplat_R(8));
+    const HVX_Vector c3      = Q6_V_vdelta_VV(c0, Q6_Vb_vsplat_R(12));
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector i8      = Q6_Vb_vsplat_R(8);
+    for (int r = 0; r < HMX_FP16_TILE_N_ROWS / 2; ++r) {
+        const uint8_t *r0 = src + 2 * r * row_stride;
+        const uint8_t *r1 = r0 + row_stride;
+
+        HVX_VectorPair vp = Q6_W_vshuff_VVR(hvx_vmemu(r1 + packed_off), hvx_vmemu(r0 + packed_off), -1);
+        HVX_Vector     a  = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(Q6_Vub_vlsr_VubR(Q6_V_lo_W(vp), 4 * upper), mask_h4), i8);
+        HVX_Vector     b  = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(Q6_Vub_vlsr_VubR(Q6_V_hi_W(vp), 4 * upper), mask_h4), i8);
+        HVX_VectorPair wa = Q6_Wh_vunpack_Vb(a);
+        HVX_VectorPair wb = Q6_Wh_vunpack_Vb(b);
+        HVX_Vector     sc = Q6_V_lo_W(Q6_W_vshuff_VVR(hvx_vmemu(r1 + scale_off), hvx_vmemu(r0 + scale_off), -2));
+
+        t0[r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(wa)), Q6_V_vdelta_VV(sc, c0)));
+        t1[r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(wa)), Q6_V_vdelta_VV(sc, c1)));
+        t2[r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(wb)), Q6_V_vdelta_VV(sc, c2)));
+        t3[r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(wb)), Q6_V_vdelta_VV(sc, c3)));
+    }
+}
 DEFINE_DEQUANTIZE_Q4_X4_ROWS(q4_1)
 DEFINE_DEQUANTIZE_Q4_X4_ROWS(iq4_nl)
 
