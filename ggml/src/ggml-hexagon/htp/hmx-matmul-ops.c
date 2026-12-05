@@ -1107,13 +1107,26 @@ int hmx_matmul_q_f32(struct htp_context *ctx, float *restrict dst, const float *
         void *vtcm_weight_bufs[2] = { vtcm_scratch0, vtcm_scratch1 };
         void *vtcm_output_bufs[2] = { vtcm_output,   vtcm_scratch2 };
 
+        // The F32 rows go by DMA into the dequant buffers, idle until B_0, when they fit there: HVX converts them from
+        // VTCM instead of DDR, and A_0 (pushed after them, the queue is shared) overlaps the conversion
+        const float *activation_chunk = activation + mr * k;
+        const size_t f32_row_bytes    = (size_t) k * sizeof(float);
+        const bool   act_in_vtcm      = n_rows * f32_row_bytes <= scratch0_size + scratch1_size;
+        if (act_in_vtcm) {
+            dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_scratch0, activation_chunk), f32_row_bytes, f32_row_bytes,
+                           f32_row_bytes, n_rows);
+        }
+
         // prologue: A0
         const size_t n_cols_A0 = hex_smin(n - 0 * n_chunk_n_cols, n_chunk_n_cols);
         hmx_q_chunk_half_dma_push(ctx, vtcm_qweight, permuted_weight, row_stride, n, n_chunk_n_cols, 0, 0);
         hmx_q_chunk_half_dma_push(ctx, vtcm_qweight, permuted_weight, row_stride, n, n_chunk_n_cols, 0, 1);
 
+        if (act_in_vtcm) {
+            dma_queue_pop(ctx->dma[0]);
+            activation_chunk = (const float *) vtcm_scratch0;
+        }
         {
-            const float *activation_chunk = activation + mr * k;
             activation_transfer_task_state_t st = { vtcm_activation, activation_chunk, 0, (int) n_rows, 0, k, k };
             worker_pool_run_func(ctx->worker_pool, transfer_activation_weight_tiles_worker_fn, &st, ctx->n_threads);
         }
