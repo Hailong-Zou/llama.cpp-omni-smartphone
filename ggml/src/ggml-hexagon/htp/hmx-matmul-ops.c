@@ -422,6 +422,15 @@ static inline void dequantize_x4x2_##helper_prefix##_x4_rows(                   
         t2[r] = Q6_V_lo_W(p1);                                                                                 \
         t3[r] = Q6_V_hi_W(p1);                                                                                 \
     }                                                                                                          \
+}                                                                                                              \
+                                                                                                               \
+static inline void dequantize_x4x2_##helper_prefix##_x8_rows(                                                  \
+        const uint8_t *restrict src, size_t row_stride, unsigned packed_off, unsigned scale_off,               \
+        unsigned scale_off_hi, const HVX_Vector vlut_cvt, HVX_Vector *restrict t) {                            \
+    dequantize_x4x2_##helper_prefix##_x4_rows(src, row_stride, packed_off, scale_off, false, vlut_cvt, t,      \
+                                              t + 16, t + 32, t + 48);                                         \
+    dequantize_x4x2_##helper_prefix##_x4_rows(src, row_stride, packed_off, scale_off_hi, true, vlut_cvt, t + 64, \
+                                              t + 80, t + 96, t + 112);                                        \
 }
 
 // Q4_0 batch-4 step: the bytes of a row pair are interleaved before the nibbles are unpacked, so each tile vector
@@ -468,6 +477,56 @@ static inline void dequantize_x4x2_q4_0_x4_rows(
 DEFINE_DEQUANTIZE_Q4_X4_ROWS(q4_1)
 DEFINE_DEQUANTIZE_Q4_X4_ROWS(iq4_nl)
 
+// 8 k tiles (one x4x2 block of 256) from one load per row: the lower nibbles give tiles 0-3, the upper nibbles 4-7
+// (the scales of sub-blocks 4-7 are the same vector, rotated)
+static inline void dequantize_x4x2_q4_0_x8_rows(const uint8_t *restrict src, size_t row_stride, unsigned packed_off,
+                                                unsigned scale_off, unsigned scale_off_hi, const HVX_Vector vlut_cvt,
+                                                HVX_Vector *restrict t) {
+    (void) scale_off_hi;
+    (void) vlut_cvt;
+    static const uint8_t __attribute__((aligned(128))) repl_w0[128] = {
+        0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x20, 0x20, 0x20, 0x20, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x40, 0x40, 0x40, 0x40, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x20, 0x20, 0x20, 0x20, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+    };
+    const HVX_Vector c0      = hvx_vmem(repl_w0);
+    const HVX_Vector c1      = Q6_V_vdelta_VV(c0, Q6_Vb_vsplat_R(4));
+    const HVX_Vector c2      = Q6_V_vdelta_VV(c0, Q6_Vb_vsplat_R(8));
+    const HVX_Vector c3      = Q6_V_vdelta_VV(c0, Q6_Vb_vsplat_R(12));
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector i8      = Q6_Vb_vsplat_R(8);
+    for (int r = 0; r < HMX_FP16_TILE_N_ROWS / 2; ++r) {
+        const uint8_t *r0 = src + 2 * r * row_stride;
+        const uint8_t *r1 = r0 + row_stride;
+
+        HVX_VectorPair vp  = Q6_W_vshuff_VVR(hvx_vmemu(r1 + packed_off), hvx_vmemu(r0 + packed_off), -1);
+        HVX_Vector     a   = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(Q6_V_lo_W(vp), mask_h4), i8);
+        HVX_Vector     b   = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(Q6_V_hi_W(vp), mask_h4), i8);
+        HVX_Vector     au  = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(Q6_V_lo_W(vp), 4), i8);
+        HVX_Vector     bu  = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(Q6_V_hi_W(vp), 4), i8);
+        HVX_VectorPair wa  = Q6_Wh_vunpack_Vb(a);
+        HVX_VectorPair wb  = Q6_Wh_vunpack_Vb(b);
+        HVX_VectorPair wau = Q6_Wh_vunpack_Vb(au);
+        HVX_VectorPair wbu = Q6_Wh_vunpack_Vb(bu);
+        HVX_Vector     sc  = Q6_V_lo_W(Q6_W_vshuff_VVR(hvx_vmemu(r1 + scale_off), hvx_vmemu(r0 + scale_off), -2));
+        HVX_Vector     su  = Q6_V_vror_VR(sc, 16);  // the scales of sub-blocks 4-7
+
+        t[0 * 16 + r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(wa)), Q6_V_vdelta_VV(sc, c0)));
+        t[1 * 16 + r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(wa)), Q6_V_vdelta_VV(sc, c1)));
+        t[2 * 16 + r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(wb)), Q6_V_vdelta_VV(sc, c2)));
+        t[3 * 16 + r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(wb)), Q6_V_vdelta_VV(sc, c3)));
+        t[4 * 16 + r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(wau)), Q6_V_vdelta_VV(su, c0)));
+        t[5 * 16 + r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(wau)), Q6_V_vdelta_VV(su, c1)));
+        t[6 * 16 + r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(wbu)), Q6_V_vdelta_VV(su, c2)));
+        t[7 * 16 + r] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(wbu)), Q6_V_vdelta_VV(su, c3)));
+    }
+}
+
 #define DEFINE_DEQUANTIZE_Q4_TASK(suffix, lut_name, helper_prefix, dblk_size, scale_step)                      \
 static void dequantize_x4x2_weight_to_fp16_tiles_task_##suffix(                                                \
         const x4x2_dequantize_state_t *state,                                                                  \
@@ -484,6 +543,17 @@ static void dequantize_x4x2_weight_to_fp16_tiles_task_##suffix(                 
     for (unsigned t = start_tile; t < (unsigned)end_tile; ) {                                                  \
         if (kt >= (unsigned)n_k_tiles) { kt = 0; ct++; }                                                       \
                                                                                                                \
+        if ((kt % 8 == 0) && (t + 8 <= (unsigned)end_tile) && (fastdiv(t + 7, &n_k_tiles_div) == ct)) {        \
+            unsigned blk_idx    = ((kt * 32) / QK_Q4_0x4x2);                                                   \
+            unsigned packed_off = blk_idx * (QK_Q4_0x4x2 / 2);                                                 \
+            unsigned scale_off  = qrow_size + blk_idx * (dblk_size);                                           \
+            dequantize_x4x2_##helper_prefix##_x8_rows(                                                         \
+                state->src + ct * HMX_FP16_TILE_N_COLS * state->row_stride, state->row_stride, packed_off,     \
+                scale_off, scale_off + 4 * (scale_step), vlut_cvt,                                             \
+                (HVX_Vector *) (state->dst + t * HMX_FP16_TILE_N_ELMS));                                       \
+            t += 8; kt += 8;                                                                                   \
+            continue;                                                                                          \
+        }                                                                                                      \
         if ((kt % 4 == 0) && (t + 4 <= (unsigned)end_tile) && (fastdiv(t + 3, &n_k_tiles_div) == ct)) {        \
             unsigned blk_idx      = ((kt * 32) / QK_Q4_0x4x2);                                                 \
             unsigned sub_blk_base = ((kt * 32) % QK_Q4_0x4x2) / 32;                                            \
@@ -698,7 +768,7 @@ static void dequantize_x4x2_state_init(
     size_t n_col_tiles = n_cols / HMX_FP16_TILE_N_COLS;
     size_t n_tot_tiles = n_col_tiles * n_k_tiles;
 
-    size_t n_tiles_per_task = hmx_ceil_div(n_tot_tiles, ctx->n_threads);
+    size_t n_tiles_per_task = hex_align_up(hmx_ceil_div(n_tot_tiles, ctx->n_threads), 8);
 
     state->n_tasks          = (n_tot_tiles + n_tiles_per_task - 1) / n_tiles_per_task;
     state->n_tot_tiles      = n_tot_tiles;
