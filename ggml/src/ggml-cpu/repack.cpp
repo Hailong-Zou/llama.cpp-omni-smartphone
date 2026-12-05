@@ -4445,11 +4445,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
         }
 
-        // Guided schedule: a chunk takes max(64, remaining rows / (2 * nth)) rows. The first chunks are long sequential
-        // streams; the short ones at the end let the fast and the slow cores finish together.
-        const int64_t nr0 = ggml_nrows(op->src[0]);
+        // Guided schedule: a chunk takes max(64, remaining rows / (2 * nth)) rows, at most 4 MB of src0. The first chunks
+        // are long sequential streams; the short ones at the end let the fast and the slow cores finish together. The
+        // cap is for the LM head (510 MB): a core that DVFS keeps slow must not hold 1/8 of it.
+        const int64_t nr0      = ggml_nrows(op->src[0]);
+        const int64_t max_rows = std::max<int64_t>(64, (4 << 20) / nb01);
         std::vector<int64_t> chunk_start;  // chunk c: rows [chunk_start[c], chunk_start[c + 1])
-        for (int64_t start = 0; start < nr0; start += (std::max<int64_t>(64, (nr0 - start) / (2 * nth)) + NB_COLS - 1) / NB_COLS * NB_COLS) {
+        for (int64_t start = 0; start < nr0; start += (std::clamp<int64_t>((nr0 - start) / (2 * nth), 64, max_rows) + NB_COLS - 1) / NB_COLS * NB_COLS) {
             chunk_start.push_back(start);
         }
         chunk_start.push_back(nr0);
