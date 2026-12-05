@@ -136,7 +136,8 @@ static int hmx_fa_find_chunk_size(size_t * Br_out,
                                   size_t   vtcm_budget,
                                   size_t   n_threads,
                                   size_t   q_elem_size,
-                                  bool     vpm_blocks) {
+                                  bool     vpm_blocks,
+                                  bool     one_block) {
     const size_t T       = HMX_FP16_TILE_N_ROWS;  // 32
     const size_t br_unit = hmx_ceil_div(T, gqa_factor);
     // Bc must be a multiple of 64 so that n_tiles_per_bc is even.  The softmax
@@ -165,8 +166,10 @@ static int hmx_fa_find_chunk_size(size_t * Br_out,
 
     // Pipeline constraint: cap Bc so n_kv_blocks >= FA_MIN_KV_BLOCKS.
     // Only relax when kv_len is too short to form enough blocks.
-    const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_threads >= 2);
-    size_t       Bc_limit     = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
+    // one_block: the whole KV in one block, without the pipeline
+    const bool   can_pipeline = (!one_block && kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_threads >= 2);
+    size_t       Bc_limit     = one_block    ? hex_align_up(kv_len, bc_unit) :
+                                can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
                                                (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
     // vpm_blocks: the largest Bc that still gives FA_MIN_KV_BLOCKS blocks (1032: 384 x 3 instead of 320 x 4), and two
     // S buffers
@@ -1706,8 +1709,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // unmasked attention with a padded head dim (the vision encoder): fewer, larger KV blocks and two S buffers (the
     // pipeline runs QK(b+1) during softmax(b)); the masked LLM attention and the other encoders keep theirs
     const bool vpm_blocks = mask == NULL && DK != neq0;
+    // a short unmasked KV (the DiT, 352): the pipeline blocks would be shorter than 128 rows, and their per-block cost
+    // is larger than the overlap; one block
+    const bool one_block = mask == NULL && nek1 < FA_MIN_KV_BLOCKS * 128;
     if (hmx_fa_find_chunk_size(&Br, &Bc, G, DK, DV, neq1, nek1, vtcm_budget, n_threads,
-                               q->type == HTP_TYPE_F32 ? sizeof(float) : sizeof(__fp16), vpm_blocks) != 0) {
+                               q->type == HTP_TYPE_F32 ? sizeof(float) : sizeof(__fp16), vpm_blocks, one_block) != 0) {
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
