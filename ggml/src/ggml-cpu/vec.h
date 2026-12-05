@@ -855,6 +855,74 @@ inline static void ggml_vec_scale_f16(const int n, ggml_fp16_t * y, const float 
     }
 }
 
+// for j = 0 .. nx - 1 in order: y = y*ms[j] (only when ms[j] != 1) and then y = y + x[j]*vs[j], with the operations of
+// ggml_vec_scale_f16 and ggml_vec_mad_f16; with FP16 vector arithmetic y stays in registers for all j
+inline static void ggml_vec_mad_seq_f16(const int n, ggml_fp16_t * GGML_RESTRICT y, const int nx, const ggml_fp16_t * const * x, const float * ms, const float * vs) {
+#if defined(GGML_SIMD) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(__ARM_FEATURE_SVE)
+    const int np = (n & ~(GGML_F16_STEP - 1));
+
+    int i = 0;
+    for (; i + 128 <= np; i += 128) {
+        float16x8_t acc[16];
+        for (int k = 0; k < 16; k++) {
+            acc[k] = vld1q_f16((const __fp16 *) y + i + 8*k);
+        }
+        for (int j = 0; j < nx; j++) {
+            if (ms[j] != 1.0f) {
+                const float16x8_t vm = vdupq_n_f16(ms[j]);
+                for (int k = 0; k < 16; k++) {
+                    acc[k] = vmulq_f16(acc[k], vm);
+                }
+            }
+            const float16x8_t vv = vdupq_n_f16(vs[j]);
+            for (int k = 0; k < 16; k++) {
+                acc[k] = vfmaq_f16(acc[k], vld1q_f16((const __fp16 *) x[j] + i + 8*k), vv);
+            }
+        }
+        for (int k = 0; k < 16; k++) {
+            vst1q_f16((__fp16 *) y + i + 8*k, acc[k]);
+        }
+    }
+    for (; i < np; i += GGML_F16_STEP) {
+        float16x8_t acc[4];
+        for (int k = 0; k < 4; k++) {
+            acc[k] = vld1q_f16((const __fp16 *) y + i + 8*k);
+        }
+        for (int j = 0; j < nx; j++) {
+            if (ms[j] != 1.0f) {
+                const float16x8_t vm = vdupq_n_f16(ms[j]);
+                for (int k = 0; k < 4; k++) {
+                    acc[k] = vmulq_f16(acc[k], vm);
+                }
+            }
+            const float16x8_t vv = vdupq_n_f16(vs[j]);
+            for (int k = 0; k < 4; k++) {
+                acc[k] = vfmaq_f16(acc[k], vld1q_f16((const __fp16 *) x[j] + i + 8*k), vv);
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            vst1q_f16((__fp16 *) y + i + 8*k, acc[k]);
+        }
+    }
+    // leftovers, as in the scalar parts of ggml_vec_scale_f16 and ggml_vec_mad_f16
+    for (int j = 0; j < nx; j++) {
+        for (int l = np; l < n; ++l) {
+            if (ms[j] != 1.0f) {
+                y[l] = GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(y[l])*ms[j]);
+            }
+            y[l] = GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(y[l]) + GGML_CPU_FP16_TO_FP32(x[j][l])*vs[j]);
+        }
+    }
+#else
+    for (int j = 0; j < nx; j++) {
+        if (ms[j] != 1.0f) {
+            ggml_vec_scale_f16(n, y, ms[j]);
+        }
+        ggml_vec_mad_f16(n, y, x[j], vs[j]);
+    }
+#endif
+}
+
 inline static void ggml_vec_norm_f32 (const int n, float * s, const float * x) { ggml_vec_dot_f32(n, s, 0, x, 0, x, 0, 1); *s = sqrtf(*s);   }
 inline static void ggml_vec_sqr_f32  (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = x[i]*x[i];   }
 inline static void ggml_vec_sqr_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {

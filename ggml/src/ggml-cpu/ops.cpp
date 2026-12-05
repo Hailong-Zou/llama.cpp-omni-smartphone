@@ -8329,6 +8329,12 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
     int ith = params->ith;
 
+    // F16 V: VKQ16 is updated for a block of positions at a time (ggml_vec_mad_seq_f16)
+    constexpr int V16_BLOCK = 64;
+    const ggml_fp16_t * v16_rows[V16_BLOCK];
+    float               v16_ms[V16_BLOCK];
+    float               v16_vs[V16_BLOCK];
+
     for (int ir = ir0; ir < ir1; ++ir) {
         // q indices
         const int iq3 = ir/(neq2*neq1);
@@ -8369,6 +8375,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
+        int n_v16 = 0;
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
             const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (mv == -INFINITY) {
@@ -8400,16 +8407,19 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
                     M = s;
                     ms = expf(Mold - M);
-
-                    // V = V*expf(Mold - M)
-                    ggml_vec_scale_f16(DV, VKQ16, ms);
                 } else {
                     // no new maximum, ms == 1.0f, vs != 1.0f
                     vs = expf(s - M);
                 }
 
-                // V += v*expf(s - M)
-                ggml_vec_mad_f16(DV, VKQ16, (const ggml_fp16_t *) v_data, vs);
+                // V = V*expf(Mold - M) + v*expf(s - M), for V16_BLOCK positions at a time
+                v16_rows[n_v16] = (const ggml_fp16_t *) v_data;
+                v16_ms[n_v16]   = ms;
+                v16_vs[n_v16]   = vs;
+                if (++n_v16 == V16_BLOCK) {
+                    ggml_vec_mad_seq_f16(DV, VKQ16, n_v16, v16_rows, v16_ms, v16_vs);
+                    n_v16 = 0;
+                }
             } else {
                 if (s > M) {
                     // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
@@ -8437,6 +8447,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         }
 
         if (v->type == GGML_TYPE_F16) {
+            ggml_vec_mad_seq_f16(DV, VKQ16, n_v16, v16_rows, v16_ms, v16_vs);
             for (int64_t d = 0; d < DV; ++d) {
                 VKQ32[d] = GGML_CPU_FP16_TO_FP32(VKQ16[d]);
             }
