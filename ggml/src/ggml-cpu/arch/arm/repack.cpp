@@ -1306,6 +1306,128 @@ void ggml_gemv_q5_K_8x8_q8_K(int                        n,
     ggml_gemv_q5_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
 }
 
+// Same result as ggml_vec_dot_q6_K_q8_K row by row: the integer sums are exact, and each super block adds
+// (d * y.d) * (float) (isum - 32 * isum_mins) to the row sum with one fused multiply-add, in super-block order.
+void ggml_gemv_q6_K_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    const int nb = n / QK_K;
+    const block_q6_Kx4 * b = (const block_q6_Kx4 *) vx;
+    const block_q8_K *   a = (const block_q8_K *) vy;
+
+    const uint8x16_t m4  = vdupq_n_u8(0x0F);
+    const uint8x16_t m30 = vdupq_n_u8(0x30);
+
+    for (int c = 0; c < nc; c += 4) {
+        float32x4_t sumf = vdupq_n_f32(0.0f);
+        for (int i = 0; i < nb; i++, b++) {
+            int32x4_t isum = vdupq_n_s32(0);
+            int32x4_t imin = vdupq_n_s32(0);
+            for (int j = 0; j < QK_K / 16; j += 4) {
+                const int8x16_t sc8     = vld1q_s8(b->scales + 4 * j);
+                const int16x8_t sc16_lo = vmovl_s8(vget_low_s8(sc8));
+                const int16x8_t sc16_hi = vmovl_high_s8(sc8);
+                const int32x4_t sc[4]   = { vmovl_s16(vget_low_s16(sc16_lo)), vmovl_high_s16(sc16_lo),
+                                            vmovl_s16(vget_low_s16(sc16_hi)), vmovl_high_s16(sc16_hi) };
+                for (int k = 0; k < 4; k++) {
+                    const uint8x16_t v0 = vld1q_u8(b->ql + 32 * (j + k));
+                    const uint8x16_t v1 = vld1q_u8(b->ql + 32 * (j + k) + 16);
+                    const uint8x16_t h  = vld1q_u8(b->qh + 16 * (j + k));
+                    const int8x16_t  q8 = vld1q_s8(a[i].qs + 16 * (j + k));
+                    // q6 values 0..63 of 4 rows x 4 weights each: low 4 bits | high 2 bits in bits 4-5
+                    const int8x16_t q0 = vreinterpretq_s8_u8(vbslq_u8(m30, vshlq_n_u8(h, 4), vandq_u8(v0, m4)));
+                    const int8x16_t q1 = vreinterpretq_s8_u8(vbslq_u8(m30, vshlq_n_u8(h, 2), vshrq_n_u8(v0, 4)));
+                    const int8x16_t q2 = vreinterpretq_s8_u8(vbslq_u8(m30, h, vandq_u8(v1, m4)));
+                    const int8x16_t q3 = vreinterpretq_s8_u8(vbslq_u8(m30, vshrq_n_u8(h, 2), vshrq_n_u8(v1, 4)));
+                    int32x4_t dot = vdotq_laneq_s32(vdupq_n_s32(0), q0, q8, 0);
+                    dot = vdotq_laneq_s32(dot, q1, q8, 1);
+                    dot = vdotq_laneq_s32(dot, q2, q8, 2);
+                    dot = vdotq_laneq_s32(dot, q3, q8, 3);
+                    isum = vmlaq_s32(isum, dot, sc[k]);
+                    imin = vmlaq_n_s32(imin, sc[k], a[i].bsums[j + k]);
+                }
+            }
+            const float32x4_t d = vmulq_n_f32(vcvt_f32_f16(vld1_f16((const __fp16 *) b->d)), a[i].d);
+            sumf = vfmaq_f32(sumf, d, vcvtq_f32_s32(vsubq_s32(isum, vshlq_n_s32(imin, 5))));
+        }
+        vst1q_f32(s + c, sumf);
+    }
+    return;
+#endif
+    ggml_gemv_q6_K_4x4_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+// 16 q6 x q8 products of sub block j for 4 rows (lanes): weights q0..q3 (4 per row each), activations of src1 row m
+// in lane m of a0..a3
+template <int m>
+static inline int32x4_t q6_Kx4_dot(int8x16_t q0, int8x16_t q1, int8x16_t q2, int8x16_t q3,
+                                   int8x16_t a0, int8x16_t a1, int8x16_t a2, int8x16_t a3) {
+    int32x4_t dot = vdotq_laneq_s32(vdupq_n_s32(0), q0, a0, m);
+    dot = vdotq_laneq_s32(dot, q1, a1, m);
+    dot = vdotq_laneq_s32(dot, q2, a2, m);
+    return vdotq_laneq_s32(dot, q3, a3, m);
+}
+#endif
+
+void ggml_gemm_q6_K_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    const int nb = n / QK_K;
+
+    const uint8x16_t m4  = vdupq_n_u8(0x0F);
+    const uint8x16_t m30 = vdupq_n_u8(0x30);
+
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_Kx4 * a = (const block_q8_Kx4 *) vy + y * nb;
+        const block_q6_Kx4 * b = (const block_q6_Kx4 *) vx;
+        for (int c = 0; c < nc; c += 4) {
+            float32x4_t sumf[4] = { vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f) };
+            for (int i = 0; i < nb; i++, b++) {
+                int32x4_t isum[4] = { vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0) };
+                int32x4_t imin[4] = { vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0) };
+                for (int j = 0; j < QK_K / 16; j += 4) {
+                    const int8x16_t sc8     = vld1q_s8(b->scales + 4 * j);
+                    const int16x8_t sc16_lo = vmovl_s8(vget_low_s8(sc8));
+                    const int16x8_t sc16_hi = vmovl_high_s8(sc8);
+                    const int32x4_t sc[4]   = { vmovl_s16(vget_low_s16(sc16_lo)), vmovl_high_s16(sc16_lo),
+                                                vmovl_s16(vget_low_s16(sc16_hi)), vmovl_high_s16(sc16_hi) };
+                    for (int k = 0; k < 4; k++) {
+                        const uint8x16_t v0 = vld1q_u8(b->ql + 32 * (j + k));
+                        const uint8x16_t v1 = vld1q_u8(b->ql + 32 * (j + k) + 16);
+                        const uint8x16_t h  = vld1q_u8(b->qh + 16 * (j + k));
+                        const int8x16_t q0 = vreinterpretq_s8_u8(vbslq_u8(m30, vshlq_n_u8(h, 4), vandq_u8(v0, m4)));
+                        const int8x16_t q1 = vreinterpretq_s8_u8(vbslq_u8(m30, vshlq_n_u8(h, 2), vshrq_n_u8(v0, 4)));
+                        const int8x16_t q2 = vreinterpretq_s8_u8(vbslq_u8(m30, h, vandq_u8(v1, m4)));
+                        const int8x16_t q3 = vreinterpretq_s8_u8(vbslq_u8(m30, vshrq_n_u8(h, 2), vshrq_n_u8(v1, 4)));
+                        // weights 4 u .. 4 u + 3 of sub block j + k for src1 row m: qs[64 (j + k) + 16 u + 4 m ..]
+                        const int8_t *  qs = a[i].qs + 64 * (j + k);
+                        const int8x16_t a0 = vld1q_s8(qs);
+                        const int8x16_t a1 = vld1q_s8(qs + 16);
+                        const int8x16_t a2 = vld1q_s8(qs + 32);
+                        const int8x16_t a3 = vld1q_s8(qs + 48);
+                        isum[0] = vmlaq_s32(isum[0], q6_Kx4_dot<0>(q0, q1, q2, q3, a0, a1, a2, a3), sc[k]);
+                        isum[1] = vmlaq_s32(isum[1], q6_Kx4_dot<1>(q0, q1, q2, q3, a0, a1, a2, a3), sc[k]);
+                        isum[2] = vmlaq_s32(isum[2], q6_Kx4_dot<2>(q0, q1, q2, q3, a0, a1, a2, a3), sc[k]);
+                        isum[3] = vmlaq_s32(isum[3], q6_Kx4_dot<3>(q0, q1, q2, q3, a0, a1, a2, a3), sc[k]);
+                        for (int m = 0; m < 4; m++) {
+                            imin[m] = vmlaq_n_s32(imin[m], sc[k], a[i].bsums[4 * j + 4 * m + k]);
+                        }
+                    }
+                }
+                const float32x4_t d = vcvt_f32_f16(vld1_f16((const __fp16 *) b->d));
+                for (int m = 0; m < 4; m++) {
+                    sumf[m] = vfmaq_f32(sumf[m], vmulq_n_f32(d, a[i].d[m]), vcvtq_f32_s32(vsubq_s32(isum[m], vshlq_n_s32(imin[m], 5))));
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                vst1q_f32(s + (4 * y + m) * bs + c, sumf[m]);
+            }
+        }
+    }
+    return;
+#endif
+    ggml_gemm_q6_K_4x4_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+}
+
 void ggml_gemv_q6_K_8x4_q8_K(int                        n,
                              float * GGML_RESTRICT      s,
                              size_t                     bs,
