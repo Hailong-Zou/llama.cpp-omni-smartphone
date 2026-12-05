@@ -595,6 +595,14 @@ bool omni_duplex_push_image(struct omni_context * ctx_omni,
                             const std::string & img_fname,
                             int max_slice_nums = -1);
 
+// 提交下一帧在 chunk 开始时刻（chunk_start）采集的图片，在 chunk_start 调用。encoder 线程立即预处理，然后在
+// chunk_end 之前自己选 VPM 的启动时刻和编码大小（LLM decode 空闲时全量编码，否则按 OMNI_VPM_TS_COMP 压缩或复用），
+// 结果给之后下一次 push_frame 的帧。
+bool omni_duplex_push_image_slot(struct omni_context * ctx_omni,
+                                 const std::string & img_fname,
+                                 std::chrono::high_resolution_clock::time_point chunk_start,
+                                 std::chrono::high_resolution_clock::time_point chunk_end);
+
 // 阻塞拿下一帧的处理结果（按 push 顺序 FIFO）。
 //   timeout_ms < 0 : 无限等待
 //   timeout_ms = 0 : 非阻塞 try_pop

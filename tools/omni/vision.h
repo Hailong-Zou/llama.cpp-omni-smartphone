@@ -107,6 +107,14 @@ bool vision_image_preprocess(struct vision_ctx * ctx, const struct vision_image_
 bool vision_image_encode      (struct vision_ctx * ctx, int n_threads, struct vision_image_f32 * img, float * vec);
 bool vision_image_batch_encode(struct vision_ctx * ctx, int n_threads, const struct vision_image_f32_batch * imgs, float * vec);
 
+// 稀疏刷新（omni OMNI_VPM_TS_COMP=kv:<n>）：常驻 cache 存 overview 每个 patch 的每层 ViT K/V 和 resampler K/V（F16）。
+// kv_fill 全量编码并写满 cache；kv_sparse 只编码 idx 列出的 patch（个数即图形状），其余 patch 的 K/V 取 cache，
+// 刷新的行写回 cache。cache 的网格是第一次 kv_fill 的 overview 网格。
+bool vision_kv_cache_init(struct vision_ctx * ctx, int gw, int gh);
+bool vision_image_encode_kv_fill(struct vision_ctx * ctx, int n_threads, struct vision_image_f32 * img, float * vec);
+bool vision_image_encode_kv_sparse(struct vision_ctx * ctx, int n_threads, const struct vision_image_f32 * img,
+                                   const std::vector<int> & idx, float * vec);
+
 // batch encode 开关：是否对多个尺寸相同的 slice 启用批量编码优化
 // 默认关闭；只有大图/高清高刷等 slice 数较多的场景才建议开启
 void vision_set_batch_encode(struct vision_ctx * ctx, bool enable);

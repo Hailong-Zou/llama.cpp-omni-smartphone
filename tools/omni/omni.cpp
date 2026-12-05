@@ -3990,6 +3990,8 @@ struct DuplexEncodeReq {
     int         index;
     int         max_slice_nums;  // -1 = 使用全局
     bool        image_only = false;  // omni_duplex_push_image 提前提交的图片：只做 VPM，结果给下一个帧请求
+    bool        slot = false;        // omni_duplex_push_image_slot：encoder 自己选 VPM 启动时刻
+    std::chrono::high_resolution_clock::time_point chunk_start, chunk_end;
 };
 
 struct DuplexPrefillPacket {
@@ -4033,6 +4035,62 @@ struct DuplexPipeline {
     // image_only 请求编出的图片 embedding 和它的 VPM 耗时，属于队列里的下一个帧请求（FIFO）。只有 encoder 线程读写。
     std::vector<std::vector<float>> early_vision;
     double early_vpm_ms = 0.0;
+
+    // 最近一次编码结果（复用选项和编码失败时用）；llm_busy：LLM 线程在一帧的 prefill 或 decode 中
+    std::vector<std::vector<float>> last_vision;
+    std::atomic<bool> llm_busy{false};
+    std::mutex gap_mtx;
+    std::condition_variable gap_cv;
+
+    // 图像槽位（omni_duplex_push_image_slot）：帧固定是 chunk 开始时刻采集的，encoder 收到后立即预处理，
+    // 再选 VPM 的启动时刻和编码选项，目标是不和 LLM decode 重叠：
+    //   gap     : LLM 空闲（上一个 unit 的 decode 已结束）→ 立即开始，用到 chunk_end - margin 前放得下的最大选项（全量优先）
+    //   overlap : 到 T_c = chunk_end - margin - 重叠选项估计 LLM 仍忙 → 用重叠选项（估计 <= ovl_ms）
+    // 选项来自 OMNI_VPM_TS_COMP（逗号分隔：reuse | lowres:<行数> | kv:<行数>），全量编码总是第 0 个选项。
+    //   kv:<n> = 稀疏刷新：和 cache 里的像素相比变化最大的 n 个 patch 过 ViT，其余 patch 的每层 K/V 用 cache
+    //            （vision_image_encode_kv_sparse）；有 kv 选项时全量编码同时写满 cache。
+    struct VpmTsOption {
+        std::string kind;     // full | lowres | kv | reuse
+        int         rows = 0;
+        double      est_ms = 0.0;  // 编码耗时估计：比估计慢时直接取实测，快时缓慢回落
+        int         gw = 0, gh = 0;
+        bool        warm = false;  // 图形状已在 HTP 上跑过（新形状第一次要 199-258 ms）；没跑过的不参与选择
+    };
+    std::vector<VpmTsOption> vpm_ts_opts;
+    bool vpm_kv = false;              // 有 kv 选项
+    bool vpm_kv_valid = false;        // cache 已由一次全量编码写满
+    vision_image_f32 vpm_kv_pixels;   // cache 里每个 patch 对应的像素（overview）
+    // OMNI_VPM_TS_POLICY=2（默认；要有 kv 选项，默认 OMNI_VPM_TS_COMP=kv:128,kv:192,kv:384,kv:640,reuse，OMNI_VPM_TS_LCAP_MS=900）：
+    //   选块：kv 刷新陈旧度最大的 patch，陈旧度 = 和 cache 像素的平均 |差| + lambda * 它上次刷新以来累计的整帧平均变化
+    //   重叠：LLM 还在 decode 时，选项从大到小各在自己的最晚启动时刻判断一次：按 decode 速度模型预测上一个 chunk 的 L，
+    //         不超过 OMNI_VPM_TS_LCAP_MS 且不推迟下一个 prefill 就开始；最小的 kv 选项总是可以
+    //   值不值：最小 kv 选项刷新后剩下的平均陈旧度低于 OMNI_VPM_TS_WORTH 时，不为更大的选项付重叠代价
+    //   首包：一个 SPEAK 段完成的 decode 不到 2 个时（首段音频还没出来），重叠只用最小的 kv 选项
+    //   prefill：上一个 chunk 的 decode 还没开始（它的 prefill 在跑）时不开始大选项
+    int    vpm_policy  = 2;
+    double vpm_lcap_ms = 900.0;
+    double vpm_lambda  = 0.0;
+    double vpm_worth   = 0.0;
+    std::vector<float> vpm_stale;     // 本帧每个 patch 的陈旧度（kv 选块用）
+    std::vector<float> vpm_drift;     // 每个 patch 上次刷新以来累计的整帧平均变化
+    vision_image_f32 vpm_prev_ov;     // 上一帧（算整帧变化）
+    // LLM 线程写：当前 decode 的开始时刻（high_resolution_clock 计数），最近 3 个 SPEAK decode 的耗时
+    std::atomic<int64_t> dec_start_tick{0};
+    std::atomic<int> speak_run{0};    // 连续 SPEAK decode 个数（LISTEN 清零）
+    std::mutex dec_hist_mtx;
+    std::vector<double> speak_dec_ms;
+    // OMNI_VPM_TS_SOLO=1：SPEAK decode 耗时先减去和 VPM 重叠造成的减速（按单跑算）再进历史，
+    // 否则一次大选项重叠会把后面 3 个 chunk 的预测抬高，挡住下一个大选项
+    int vpm_solo = 0;
+    // encoder 写：最近一次 VPM 编码的开始/结束时刻（结束 0 = 还在跑）和行数
+    std::atomic<int64_t> vpm_run_s{0}, vpm_run_e{0};
+    std::atomic<int> vpm_run_rows{0};
+    double vpm_ts_margin_ms = 40.0;   // OMNI_VPM_TS_MARGIN_MS：编码结束离 chunk_end 的余量
+    double vpm_ts_ovl_ms    = 100.0;  // OMNI_VPM_TS_OVL_MS：和 decode 重叠时允许的编码耗时估计上限
+    // OMNI_VPM_TS_FLUSH_MS：最近 3 个 chunk 内有 SPEAK decode 时（T2W 在算），DiT 会长时间占着 VTCM（实测最长 262 ms，
+    // 多在 SPEAK 段刚结束时），这时 gap 里的选项要多留这么多时间
+    double vpm_ts_flush_ms  = 300.0;
+    int    vpm_since_speak  = 99;     // 离最近一次 SPEAK decode 的 chunk 数
 
     // ---------- llm ----------
     std::thread llm_thread;
@@ -9305,6 +9363,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             if (ctx_omni->token2wav_session->feed_window(window, is_last_window, chunk_wav)) {
                 auto t2w_end = std::chrono::high_resolution_clock::now();
                 double t2w_ms = std::chrono::duration<double, std::milli>(t2w_end - t2w_start).count();
+                print_with_timestamp("[prof] t2w window done ms=%.1f\n", t2w_ms);
                 
                 if (!chunk_wav.empty()) {
                     // Audio output callback (for WS protocol)
@@ -9515,14 +9574,27 @@ void t2w_thread_func(struct omni_context * ctx_omni, common_params *params) {
 // （HTP3），而 DSP 优先级只在会话开始时设（htp_iface_start）。下一个 chunk 的 prefill（约 push + 1048 ms）落进一轮的第一个
 // DiT 窗口时，窗口从约 190 ms 拖到约 500 ms，首响跟着晚。所以从一轮的第一个 SPEAK unit 送进 TTS 起，LLM prefill 开始前
 // 等这一轮的第一个 DiT 窗口算完；轮次结束、打断、或一次 prefill 等满 600 ms 也放开。
+// OMNI_VPM_DIT_ARB（默认 2）：VPM 编码和 token2mel（DiT，HTP3）窗口共享 VTCM，同时跑时 VPM 慢到 +280 ms。代替 OMNI_VPM_TS_FLUSH_MS：
+//   1 = 轮流用 NPU：DiT 窗口开始前等正在跑的 VPM 编码结束，VPM 编码开始前等正在跑的 DiT 窗口结束；VPM 只给此刻正在跑的
+//       DiT 窗口留它的预计剩余时间
+//   2 = DiT 不等（音频只有约 50-150 ms 余量，等 VPM 会断音）：VPM 编码开始前等正在跑的 DiT 窗口结束；说话时 DiT 窗口
+//       大约每秒一个，按窗口起点间隔预测下一个窗口，VPM 只为和它重叠的部分留余量（不重叠时为 0）
 // 进程级，T2W 线程可能比 pipeline 活得久。
 struct DuplexNpuArb {
+    int  on = 2;
     std::mutex mtx;
     std::condition_variable cv;
     bool hold       = false;          // LLM prefill 开始前要等
     bool first_next = true;           // 下一个 DiT 窗口是一轮的第一个（T2W 线程在轮次结束时置位）
     bool dit_first  = false;          // 一轮的第一个 DiT 窗口在跑
+    bool vpm = false;                 // VPM 编码在跑
+    bool dit = false;                 // DiT 窗口在跑
     std::chrono::high_resolution_clock::time_point dit_start;
+    std::chrono::high_resolution_clock::time_point dit_last_start;   // 上一个窗口的起点
+    double dit_est_ms    = 330.0;     // DiT 窗口耗时估计：比估计慢时取实测，快时缓慢回落
+    double dit_period_ms = 1000.0;    // 说话时窗口起点间隔（EMA，只用 < 1600 ms 的间隔）
+    double dit_wait_ms   = 0.0;       // 当前 DiT 窗口开始前等 VPM 的时间
+    ggml_hexagon_thread_stats dit_htp0 = {};  // T2W thread HTP counters at the start of the DiT window
 };
 static DuplexNpuArb g_npu_arb;
 
@@ -9547,13 +9619,23 @@ static void duplex_npu_arb_install() {
     using clk = std::chrono::high_resolution_clock;
     token2wav_set_compute_hooks(
         [] {
-            std::lock_guard<std::mutex> lk(g_npu_arb.mtx);
+            std::unique_lock<std::mutex> lk(g_npu_arb.mtx);
+            const clk::time_point t0 = clk::now();
+            if (g_npu_arb.on == 1) {
+                g_npu_arb.cv.wait(lk, [] { return !g_npu_arb.vpm; });
+            }
+            g_npu_arb.dit         = true;
             g_npu_arb.dit_first   = g_npu_arb.first_next;
             g_npu_arb.first_next  = false;
             g_npu_arb.dit_start   = clk::now();
+            g_npu_arb.dit_wait_ms = std::chrono::duration<double, std::milli>(g_npu_arb.dit_start - t0).count();
+            const double gap = std::chrono::duration<double, std::milli>(g_npu_arb.dit_start - g_npu_arb.dit_last_start).count();
+            if (gap < 1600.0) g_npu_arb.dit_period_ms = 0.8 * g_npu_arb.dit_period_ms + 0.2 * gap;
+            g_npu_arb.dit_last_start = g_npu_arb.dit_start;
+            g_npu_arb.dit_htp0       = duplex_htp_stats();
         },
         [] {
-            double ms;
+            double ms, wait;
             bool   first;
             {
                 std::lock_guard<std::mutex> lk(g_npu_arb.mtx);
@@ -9563,9 +9645,16 @@ static void duplex_npu_arb_install() {
                     g_npu_arb.hold = false;
                 }
                 g_npu_arb.dit_first = false;
+                wait = g_npu_arb.dit_wait_ms;
+                g_npu_arb.dit_est_ms = ms > g_npu_arb.dit_est_ms ? ms : 0.9 * g_npu_arb.dit_est_ms + 0.1 * ms;
+                g_npu_arb.dit = false;
             }
             g_npu_arb.cv.notify_all();
             print_with_timestamp("[prof] dit window ms=%.1f first=%d\n", ms, first ? 1 : 0);
+            print_with_timestamp("[prof] dit arb window ms=%.1f wait_vpm=%.1fms\n", ms, wait);
+            const ggml_hexagon_thread_stats d = duplex_htp_delta(g_npu_arb.dit_htp0, duplex_htp_stats());
+            print_with_timestamp("[prof] dit htp window ms=%.1f exec=%.1fms vtcm_wait=%.1fms dsp_wait=%.1fms\n",
+                                 ms, d.exec_us / 1000.0, d.vtcm_wait_us / 1000.0, d.dsp_wait_us / 1000.0);
         });
 }
 
@@ -9579,6 +9668,45 @@ static void duplex_npu_arb_prefill_hold() {
     lk.unlock();
     print_with_timestamp("[prof] llm prefill hold ms=%.1f\n",
                          std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
+}
+
+// 正在跑的 DiT 窗口的预计剩余时间；没有在跑时为 0
+static double duplex_npu_arb_dit_remaining() {
+    std::lock_guard<std::mutex> lk(g_npu_arb.mtx);
+    if (!g_npu_arb.dit) return 0.0;
+    const double run = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - g_npu_arb.dit_start).count();
+    return std::max(0.0, g_npu_arb.dit_est_ms - run);
+}
+
+// 编码 est_ms 的 VPM 在 start_ms（相对现在）开始时要留的余量：正在跑的 DiT 窗口的剩余时间，加上 mode 2 下预测的下一个
+// 窗口和 VPM 窗口重叠的部分（说话时：上个窗口起点 + 周期；已经过了预测起点还没开始就当作马上开始）
+static double duplex_npu_arb_margin(double start_ms, double est_ms) {
+    const double rem = duplex_npu_arb_dit_remaining();
+    if (g_npu_arb.on != 2) return rem;
+    std::lock_guard<std::mutex> lk(g_npu_arb.mtx);
+    const double since = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - g_npu_arb.dit_last_start).count();
+    if (since > 2.0 * g_npu_arb.dit_period_ms) return rem;          // 不在说话
+    const double next = std::max(g_npu_arb.dit_period_ms - since, g_npu_arb.dit ? g_npu_arb.dit_period_ms - since : 0.0);
+    const double s0 = std::max(start_ms, rem);                       // VPM 实际开始（等完正在跑的窗口）
+    const double ovl = std::min(s0 + est_ms, next + g_npu_arb.dit_est_ms) - std::max(s0, next);
+    return rem + std::max(0.0, ovl);
+}
+
+// VPM 编码前：等正在跑的 DiT 窗口结束并占住 NPU，返回等待时间
+static double duplex_npu_arb_vpm_begin() {
+    std::unique_lock<std::mutex> lk(g_npu_arb.mtx);
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    g_npu_arb.cv.wait(lk, [] { return !g_npu_arb.dit; });
+    g_npu_arb.vpm = true;
+    return std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+}
+
+static void duplex_npu_arb_vpm_end() {
+    {
+        std::lock_guard<std::mutex> lk(g_npu_arb.mtx);
+        g_npu_arb.vpm = false;
+    }
+    g_npu_arb.cv.notify_all();
 }
 
 static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * params);
@@ -9612,6 +9740,36 @@ static void duplex_start_threads(omni_context * ctx_omni, common_params * params
         duplex_init_emb_cache(ctx_omni, params);
     }
 
+    if (dup->vpm_ts_opts.empty()) {
+        if (const char * m = std::getenv("OMNI_VPM_TS_MARGIN_MS")) dup->vpm_ts_margin_ms = std::atof(m);
+        if (const char * o = std::getenv("OMNI_VPM_TS_OVL_MS"))    dup->vpm_ts_ovl_ms    = std::atof(o);
+        if (const char * f = std::getenv("OMNI_VPM_TS_FLUSH_MS"))  dup->vpm_ts_flush_ms  = std::atof(f);
+        if (const char * p = std::getenv("OMNI_VPM_TS_POLICY"))    dup->vpm_policy  = std::atoi(p);
+        if (const char * c = std::getenv("OMNI_VPM_TS_LCAP_MS"))   dup->vpm_lcap_ms = std::atof(c);
+        if (const char * l = std::getenv("OMNI_VPM_TS_LAMBDA"))    dup->vpm_lambda  = std::atof(l);
+        if (const char * w = std::getenv("OMNI_VPM_TS_WORTH"))     dup->vpm_worth   = std::atof(w);
+        if (const char * s = std::getenv("OMNI_VPM_TS_SOLO"))      dup->vpm_solo    = std::atoi(s);
+        if (const char * arb = std::getenv("OMNI_VPM_DIT_ARB")) g_npu_arb.on = std::atoi(arb);
+        dup->vpm_ts_opts.push_back({"full", 0, 360.0, 0, 0, true});
+        const char * comp = std::getenv("OMNI_VPM_TS_COMP");
+        std::string list = comp ? comp : "kv:128,kv:192,kv:384,kv:640,reuse";
+        for (size_t a = 0; a < list.size();) {
+            size_t b = list.find(',', a); if (b == std::string::npos) b = list.size();
+            std::string item = list.substr(a, b - a);
+            size_t c = item.find(':');
+            DuplexPipeline::VpmTsOption o;
+            o.kind = item.substr(0, c);
+            o.rows = c == std::string::npos ? 0 : std::atoi(item.c_str() + c + 1);
+            o.est_ms = o.rows > 0 ? 25.0 + 0.4 * o.rows : 0.0;   // T2: 192 行 94 ms、256 行 119 ms（decode 负载下）
+            o.warm   = o.kind == "reuse";
+            dup->vpm_kv = dup->vpm_kv || o.kind == "kv";
+            dup->vpm_ts_opts.push_back(o);
+            a = b + 1;
+        }
+        print_with_timestamp("Duplex: vpm ts margin=%.0fms ovl=%.0fms flush=%.0fms dit_arb=%d policy=%d lcap=%.0fms lambda=%.2f worth=%.2f comp=%s\n",
+                             dup->vpm_ts_margin_ms, dup->vpm_ts_ovl_ms, dup->vpm_ts_flush_ms, g_npu_arb.on, dup->vpm_policy,
+                             dup->vpm_lcap_ms, dup->vpm_lambda, dup->vpm_worth, list.c_str());
+    }
     if (!dup->encoder_thread.joinable()) {
         dup->encoder_thread = std::thread(duplex_encoder_thread_func, ctx_omni, params);
         print_with_timestamp("Duplex: encoder_thread created\n");
@@ -9692,11 +9850,362 @@ static void duplex_print_encoder_work(const char * name, int index, double wall_
 //   （两个独立 backend 实例会各自维护 command queue）。
 // 探针：打印 VPM / APM / pack 的分项耗时，便于对比。
 // ---------------------------------------------------------------------------
+// 把 overview 双线性缩放到 gw x gh 个 14 px patch（视野不变，行数变少）
+static void duplex_resize_grid(const vision_image_f32 & src, int gw, int gh, vision_image_f32 & dst) {
+    dst.nx = gw * 14; dst.ny = gh * 14; dst.buf.resize((size_t) 3 * dst.nx * dst.ny);
+    for (int y = 0; y < dst.ny; y++) {
+        float fy = std::max(0.0f, (y + 0.5f) * src.ny / dst.ny - 0.5f);
+        int y0 = (int) fy, y1 = std::min(y0 + 1, src.ny - 1); float wy = fy - y0;
+        for (int x = 0; x < dst.nx; x++) {
+            float fx = std::max(0.0f, (x + 0.5f) * src.nx / dst.nx - 0.5f);
+            int x0 = (int) fx, x1 = std::min(x0 + 1, src.nx - 1); float wx = fx - x0;
+            for (int c = 0; c < 3; c++) {
+                auto px = [&](int yy, int xx) { return src.buf[3 * ((size_t) yy * src.nx + xx) + c]; };
+                dst.buf[3 * ((size_t) y * dst.nx + x) + c] =
+                    (px(y0, x0) * (1 - wx) + px(y0, x1) * wx) * (1 - wy) + (px(y1, x0) * (1 - wx) + px(y1, x1) * wx) * wy;
+            }
+        }
+    }
+}
+
+// 读图片文件并预处理成 overview；失败返回 false
+static bool duplex_load_overview(omni_context * ctx_omni, const std::string & fname, vision_image_f32 & ov) {
+    unsigned char * bytes = nullptr; long n_bytes = 0;
+    if (!load_file_to_bytes(fname.c_str(), &bytes, &n_bytes)) return false;
+    vision_image_u8 * u8 = vision_image_u8_init();
+    vision_image_f32_batch pre;
+    bool ok = vision_image_load_from_bytes(bytes, n_bytes, u8) && vision_image_preprocess(ctx_omni->ctx_vision, u8, &pre);
+    vision_image_u8_free(u8);
+    free(bytes);
+    if (ok) ov = *pre.entries[0];
+    return ok;
+}
+
+// 按选项编码 overview；lowres 的网格按 overview 的宽高比取行数最接近 rows 的 gw x gh
+static bool duplex_vpm_encode_option(omni_context * ctx_omni, common_params * params, DuplexPipeline::VpmTsOption & o,
+                                     const vision_image_f32 & ov, std::vector<float> & out) {
+    DuplexPipeline * dup = ctx_omni->duplex;
+    out.resize((size_t) vision_n_mmproj_embd(ctx_omni->ctx_vision) * vision_n_output_tokens(ctx_omni->ctx_vision));
+    const int n_threads = params->cpuparams.n_threads;
+    if (o.kind == "full" && dup->vpm_kv) {
+        o.gw = ov.nx / 14; o.gh = ov.ny / 14;
+        vision_image_f32 img = ov;
+        const bool ok = vision_image_encode_kv_fill(ctx_omni->ctx_vision, n_threads, &img, out.data());
+        dup->vpm_kv_valid = ok;
+        if (ok) {
+            dup->vpm_kv_pixels = ov;
+            dup->vpm_drift.assign((size_t) o.gw * o.gh, 0.0f);
+        }
+        return ok;
+    }
+    if (o.kind == "kv") {
+        // 和 cache 像素相比，每个 patch 的平均 |差|，取最大的 rows 个
+        const int gw = ov.nx / 14, gh = ov.ny / 14, n = gw * gh;
+        const vision_image_f32 & cp = dup->vpm_kv_pixels;
+        std::vector<std::pair<float, int>> ch(n);
+        for (int p = 0; p < n; p++) {
+            if (dup->vpm_policy == 2 && (int) dup->vpm_stale.size() == n) {
+                ch[p] = { dup->vpm_stale[p], p };
+                continue;
+            }
+            const int i = p / gw, j = p % gw;
+            double acc = 0.0;
+            for (int y = 0; y < 14; y++) {
+                const size_t row = 3 * ((size_t) (i * 14 + y) * ov.nx + j * 14);
+                for (int x = 0; x < 3 * 14; x++) acc += std::fabs(ov.buf[row + x] - cp.buf[row + x]);
+            }
+            ch[p] = { (float) acc, p };
+        }
+        const int m = std::min(o.rows, n);
+        std::partial_sort(ch.begin(), ch.begin() + m, ch.end(), [](const auto & a, const auto & b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        std::vector<int> idx(m);
+        for (int k = 0; k < m; k++) idx[k] = ch[k].second;
+        std::sort(idx.begin(), idx.end());
+        o.gw = m; o.gh = 1;
+        if (!vision_image_encode_kv_sparse(ctx_omni->ctx_vision, n_threads, &ov, idx, out.data())) return false;
+        for (int p : idx) {
+            const int i = p / gw, j = p % gw;
+            for (int y = 0; y < 14; y++) {
+                const size_t row = 3 * ((size_t) (i * 14 + y) * ov.nx + j * 14);
+                std::copy_n(ov.buf.begin() + row, 3 * 14, dup->vpm_kv_pixels.buf.begin() + row);
+            }
+            if ((int) dup->vpm_drift.size() == n) dup->vpm_drift[p] = 0.0f;
+        }
+        return true;
+    }
+    vision_image_f32 img;
+    const vision_image_f32 * in = &ov;
+    if (o.kind == "lowres") {
+        const int gw = ov.nx / 14, gh = ov.ny / 14;
+        const double sc = std::sqrt((double) o.rows / (gw * gh));
+        o.gw = std::max(1, (int) std::lround(gw * sc)); o.gh = std::max(1, (int) std::lround(gh * sc));
+        duplex_resize_grid(ov, o.gw, o.gh, img);
+        in = &img;
+    } else {
+        o.gw = ov.nx / 14; o.gh = ov.ny / 14;
+    }
+    return vision_image_encode(ctx_omni->ctx_vision, n_threads, const_cast<vision_image_f32 *>(in), out.data());
+}
+
+// T1（llama-bench tg48 在 cpu4-7，旁边循环跑 VPM，VPM CPU 部分在 cpu0-1）：decode 每步耗时随 VPM 同时编码的行数，
+// 返回相对单跑的速度（0..1）
+static double duplex_decode_speed(int rows) {
+    static const double r[] = { 0, 104, 264, 510, 1032 };
+    static const double t[] = { 86.8, 103.5, 113.5, 128.7, 145.3 };
+    int i = 1;
+    while (i < 4 && rows > r[i]) i++;
+    const double a = std::min(1.0, std::max(0.0, (rows - r[i - 1]) / (r[i] - r[i - 1])));
+    return t[0] / (t[i - 1] + a * (t[i] - t[i - 1]));
+}
+
+// 每个 patch 和 cache 像素的平均 |差|（0..255），累计整帧变化，得到陈旧度；返回 rows_min 个最陈旧 patch 之外的平均陈旧度
+static double duplex_vpm_staleness(DuplexPipeline * dup, const vision_image_f32 & ov, int rows_min) {
+    const int gw = ov.nx / 14, gh = ov.ny / 14, n = gw * gh;
+    const vision_image_f32 & cp = dup->vpm_kv_pixels;
+    if (cp.nx != ov.nx || cp.ny != ov.ny || (int) dup->vpm_drift.size() != n) {
+        dup->vpm_stale.clear();
+        return 0.0;
+    }
+    auto patch_diff = [&](const vision_image_f32 & a, int p) {
+        const int i = p / gw, j = p % gw;
+        double acc = 0.0;
+        for (int y = 0; y < 14; y++) {
+            const size_t row = 3 * ((size_t) (i * 14 + y) * ov.nx + j * 14);
+            for (int x = 0; x < 3 * 14; x++) acc += std::fabs(ov.buf[row + x] - a.buf[row + x]);
+        }
+        return acc * 127.5 / (14 * 14 * 3);   // 归一化像素 -> 0..255
+    };
+    double frame = 0.0;
+    if (dup->vpm_prev_ov.nx == ov.nx && dup->vpm_prev_ov.ny == ov.ny) {
+        for (int p = 0; p < n; p++) frame += patch_diff(dup->vpm_prev_ov, p);
+        frame /= n;
+    }
+    dup->vpm_prev_ov = ov;
+    dup->vpm_stale.resize(n);
+    for (int p = 0; p < n; p++) {
+        dup->vpm_drift[p] += (float) frame;
+        dup->vpm_stale[p] = (float) (patch_diff(cp, p) + dup->vpm_lambda * dup->vpm_drift[p]);
+    }
+    std::vector<float> st = dup->vpm_stale;
+    const int m = std::min(rows_min, n);
+    std::nth_element(st.begin(), st.begin() + m, st.end(), std::greater<float>());
+    double rest = 0.0;
+    for (int p = m; p < n; p++) rest += st[p];
+    return n > m ? rest / (n - m) : 0.0;
+}
+
+// 图像槽位：帧在 chunk_start 采集，立即预处理；再选 VPM 启动时刻和编码选项（见 DuplexPipeline::VpmTsOption 的说明），结果放进 early_vision
+static void duplex_vpm_slot(omni_context * ctx_omni, common_params * params, DuplexEncodeReq * req) {
+    using clk = std::chrono::high_resolution_clock;
+    DuplexPipeline * dup = ctx_omni->duplex;
+    auto dur = [](double ms) { return std::chrono::duration_cast<clk::duration>(std::chrono::duration<double, std::milli>(ms)); };
+    auto ms  = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    auto & opts = dup->vpm_ts_opts;
+
+    // 预处理在 encoder 收到请求时就做（上一个 unit 的 APM 之后、它的 decode 之前，CPU decode 还没开始）
+    duplex_htp_set_module(DUPLEX_MOD_VPM);
+    const clk::time_point t_req = clk::now();
+    vision_image_f32 ov;
+    const bool loaded = duplex_load_overview(ctx_omni, req->img_fname, ov);
+    const clk::time_point t_pre = clk::now();
+
+    // 可用 = 不是复用、形状已预热、kv 选项的 cache 已写满
+    auto usable = [&](int i) { return opts[i].kind != "reuse" && opts[i].warm && (opts[i].kind != "kv" || dup->vpm_kv_valid); };
+    // 重叠选项：估计耗时 <= ovl_ms 的选项里行数最多的；没有时复用上一帧
+    int ovl = -1;
+    for (int i = 1; i < (int) opts.size(); i++) {
+        if (usable(i) && opts[i].est_ms <= dup->vpm_ts_ovl_ms && (ovl < 0 || opts[i].rows > opts[ovl].rows)) ovl = i;
+    }
+    if (ovl < 0) {
+        for (int i = 1; i < (int) opts.size(); i++) if (opts[i].kind == "reuse") ovl = i;
+    }
+    if (dup->last_vision.empty() || ovl < 0) ovl = 0;
+    const clk::time_point end = req->chunk_end - dur(dup->vpm_ts_margin_ms);
+    // LLM 空闲 = 上一个 unit 的 decode 已结束且没有已提交未 prefill 的 unit（decode 结束到弹出下一个 unit 之间 busy 也是 false）
+    auto idle = [&]{ return (!dup->llm_busy.load() && dup->in_flight_prefill.load() == 0) || !dup->running.load(); };
+
+    const char * mode = "gap";
+    int pick = ovl;
+    double stale_rest = -1.0, lpred = 0.0;
+    if (dup->vpm_policy == 2 && dup->vpm_kv_valid && loaded) {
+        // 候选从大到小（全量最大）；最小的 kv 选项在重叠时总可以用
+        auto rows_of = [&](int i) { return i == 0 ? (1 << 30) : opts[i].rows; };
+        std::vector<int> cands;
+        int min_kv = -1;
+        for (int i = 0; i < (int) opts.size(); i++) {
+            if (!usable(i)) continue;
+            cands.push_back(i);
+            if (opts[i].kind == "kv" && (min_kv < 0 || opts[i].rows < opts[min_kv].rows)) min_kv = i;
+        }
+        std::sort(cands.begin(), cands.end(), [&](int a, int b) { return rows_of(a) > rows_of(b); });
+        stale_rest = duplex_vpm_staleness(dup, ov, min_kv >= 0 ? opts[min_kv].rows : 0);
+        if (min_kv >= 0) ovl = pick = min_kv;
+        // 上一个 chunk 的 L（从它的音频提交 = 本 chunk 开始算），选项 c 现在开始和 decode 重叠时的预测
+        auto predict_l = [&](int c, double est, double wait) {
+            const clk::time_point dec_start{clk::duration(dup->dec_start_tick.load())};
+            double d_pred = 0.0;
+            {
+                std::lock_guard<std::mutex> lk(dup->dec_hist_mtx);
+                for (double d : dup->speak_dec_ms) d_pred = std::max(d_pred, d);
+            }
+            const clk::time_point now = clk::now();
+            const double step = 120.0;
+            // 单跑时剩下的 decode 时间；VPM 等完 DiT（wait）才开始，之前 decode 全速
+            double work = std::max(d_pred - ms(dec_start, now), step) - wait;
+            double left = wait;
+            if (work > 0.0) {
+                const double sp = duplex_decode_speed(opts[c].kind == "full" ? 1032 : opts[c].rows);
+                left += work <= sp * est ? work / sp : est + (work - sp * est);
+            } else {
+                left += work;
+            }
+            return std::make_pair(ms(req->chunk_start, now) + left, now + dur(left) <= req->chunk_end + dur(45.0));
+        };
+        const bool protect = dup->speak_run.load() < 2;
+        bool decided = false;
+        for (int c : cands) {
+            if (c != min_kv && stale_rest < dup->vpm_worth) continue;
+            const double est = opts[c].est_ms * 1.1;   // 和 decode 重叠时编码慢约 10%（T2）
+            // 最晚开始：在 end 前做完，留出和 DiT 窗口重叠的余量（按放在最后时的位置算）
+            const clk::time_point t_c = end - dur(est + (g_npu_arb.on ? duplex_npu_arb_margin(ms(clk::now(), end) - est, est) : 0.0));
+            if (clk::now() > t_c) continue;
+            bool became_idle;
+            {
+                std::unique_lock<std::mutex> lk(dup->gap_mtx);
+                became_idle = dup->gap_cv.wait_until(lk, t_c, idle);
+            }
+            if (became_idle) break;
+            const bool decoding = clk::time_point{clk::duration(dup->dec_start_tick.load())} >= req->chunk_start;
+            const auto pr = predict_l(c, est, g_npu_arb.on ? duplex_npu_arb_dit_remaining() : 0.0);
+            if (c == min_kv || (!protect && decoding && pr.first <= dup->vpm_lcap_ms && pr.second)) {
+                pick = c; mode = "overlap"; lpred = pr.first; decided = true;
+                break;
+            }
+        }
+        if (!decided && !idle()) {
+            // 所有候选的最晚开始都过了：最小的 kv 选项马上开始（可能稍晚于 end），没有时复用
+            mode = "overlap";
+            if (min_kv < 0) {
+                for (int i = 1; i < (int) opts.size(); i++) if (opts[i].kind == "reuse") pick = i;
+            }
+        }
+    } else {
+        std::unique_lock<std::mutex> lk(dup->gap_mtx);
+        const clk::time_point t_c = opts[ovl].kind == "reuse" ? end : end - dur(opts[ovl].est_ms);
+        if (!dup->gap_cv.wait_until(lk, t_c, idle)) mode = "overlap";
+    }
+    // gap 时上一个 unit 的 decode 已结束，slide_last_was_listen 是它的结果
+    dup->vpm_since_speak = ctx_omni->slide_last_was_listen.load() ? dup->vpm_since_speak + 1 : 0;
+    // 余量：仲裁时 = 正在跑的 DiT 窗口的预计剩余时间；否则 SPEAK 期间固定 OMNI_VPM_TS_FLUSH_MS
+    double reserve = g_npu_arb.on ? duplex_npu_arb_dit_remaining()
+                   : dup->vpm_since_speak <= 2 ? dup->vpm_ts_flush_ms : 0.0;
+    if (std::strcmp(mode, "gap") == 0) {
+        // 到 end 之前放得下的最大选项（mode 2：余量按每个选项的 VPM 窗口和预测的 DiT 窗口算）
+        auto rows_of = [&](int i) { return i == 0 ? (1 << 30) : opts[i].rows; };
+        auto margin  = [&](int i) { return g_npu_arb.on == 2 ? duplex_npu_arb_margin(0.0, opts[i].est_ms) : reserve; };
+        for (int i = 0; i < (int) opts.size(); i++) {
+            if (usable(i) && rows_of(i) > rows_of(pick) && clk::now() + dur(opts[i].est_ms + margin(i)) <= end) pick = i;
+        }
+        if (g_npu_arb.on == 2 && opts[pick].kind != "reuse") reserve = margin(pick);
+    } else if (dup->vpm_policy != 2 && g_npu_arb.on && opts[pick].kind != "reuse" && !dup->last_vision.empty() &&
+               clk::now() + dur(opts[pick].est_ms + reserve) > end + dur(30.0)) {
+        // 重叠时 DiT 窗口还要跑太久：复用上一帧
+        for (int i = 1; i < (int) opts.size(); i++) if (opts[i].kind == "reuse") pick = i;
+    }
+    auto & o = opts[pick];
+
+    const auto s0 = duplex_htp_stats();
+    double dit_wait = 0.0;
+    const bool use_npu = o.kind != "reuse" && loaded;
+    if (g_npu_arb.on && use_npu) {
+        dit_wait = duplex_npu_arb_vpm_begin();
+    }
+    const clk::time_point t_s = clk::now();
+    const bool busy_at_start = !idle();
+    std::vector<float> out;
+    bool ok = false;
+    if (use_npu) {
+        dup->vpm_run_e.store(0);
+        dup->vpm_run_rows.store(o.kind == "full" ? 1032 : o.rows);
+        dup->vpm_run_s.store(t_s.time_since_epoch().count());
+        ok = duplex_vpm_encode_option(ctx_omni, params, o, ov, out);
+        dup->vpm_run_e.store(clk::now().time_since_epoch().count());
+    }
+    const clk::time_point t_r = clk::now();
+    const ggml_hexagon_thread_stats vpm_htp = duplex_htp_delta(s0, duplex_htp_stats());
+    if (ok) {
+        const double lat = ms(t_s, t_r);
+        if (dup->vpm_policy == 2) {
+            // 不含等 VTCM（和 DiT 同时跑）的时间，两个方向都用 EMA；和 DiT 的冲突由余量单独算
+            const double lat_own = std::max(0.0, lat - vpm_htp.vtcm_wait_us / 1000.0);
+            o.est_ms = 0.7 * o.est_ms + 0.3 * lat_own;
+        } else {
+            o.est_ms = lat > o.est_ms ? lat : 0.9 * o.est_ms + 0.1 * lat;
+        }
+        dup->early_vision.assign(1, std::move(out));
+        dup->last_vision = dup->early_vision;
+    } else {
+        if (o.kind != "reuse") LOG_ERR("Duplex encoder: vpm slot %d: load or encode failed\n", req->index);
+        dup->early_vision = dup->last_vision;
+    }
+    dup->early_vpm_ms = ms(t_s, t_r);
+    print_with_timestamp("[prof] vpm ts index=%d mode=%s opt=%s:%d grid=%dx%d pre_at=%.1fms pre=%.1fms start=%.1fms lat=%.1fms slack=%.1fms busy=%d reserve=%.0fms dit_wait=%.0fms lpred=%.0fms stale=%.1f\n",
+                         req->index, mode, o.kind.c_str(), o.rows, o.gw, o.gh, ms(req->chunk_start, t_req), ms(t_req, t_pre),
+                         ms(req->chunk_start, t_s), ms(t_s, t_r), ms(t_r, req->chunk_end), busy_at_start ? 1 : 0, reserve, dit_wait, lpred, stale_rest);
+    duplex_print_encoder_work("vpm", req->index, dup->early_vpm_ms, vpm_htp);
+    // 空闲期里还够 300 ms 时预热一个没跑过的选项形状（结果丢弃）
+    if (loaded && std::strcmp(mode, "gap") == 0) {
+        for (auto & w : opts) {
+            if (!w.warm && (w.kind != "kv" || dup->vpm_kv_valid) && clk::now() + dur(300.0) <= end) {
+                if (g_npu_arb.on && !use_npu) duplex_npu_arb_vpm_begin();
+                std::vector<float> tmp;
+                const clk::time_point t_w = clk::now();
+                duplex_vpm_encode_option(ctx_omni, params, w, ov, tmp);
+                w.warm = true;
+                if (g_npu_arb.on && !use_npu) duplex_npu_arb_vpm_end();
+                print_with_timestamp("[prof] vpm ts warmup index=%d opt=%s:%d grid=%dx%d ms=%.1f\n", req->index, w.kind.c_str(), w.rows,
+                                     w.gw, w.gh, ms(t_w, clk::now()));
+                break;
+            }
+        }
+    }
+    if (g_npu_arb.on && use_npu) {
+        duplex_npu_arb_vpm_end();
+    }
+}
+
+// OMNI_VPM_TS_POLICY=2：会话开始前把 kv 选项的图形状各跑一遍。kv 图的形状只取决于行数和 cache 的 patch 数
+// （16:9 和 9:16 都是 1032），所以用一张 43x24 的灰图；跑完 cache 作废，等第一帧真正的全量编码写满
+static void duplex_vpm_kv_startup_warmup(omni_context * ctx_omni, common_params * params) {
+    DuplexPipeline * dup = ctx_omni->duplex;
+    duplex_htp_set_module(DUPLEX_MOD_VPM);
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    vision_image_f32 ov;
+    ov.nx = 43 * 14; ov.ny = 24 * 14; ov.buf.assign((size_t) 3 * ov.nx * ov.ny, 0.0f);
+    std::vector<float> out((size_t) vision_n_mmproj_embd(ctx_omni->ctx_vision) * vision_n_output_tokens(ctx_omni->ctx_vision));
+    if (!vision_image_encode_kv_fill(ctx_omni->ctx_vision, params->cpuparams.n_threads, &ov, out.data())) return;
+    for (auto & o : dup->vpm_ts_opts) {
+        if (o.kind != "kv") continue;
+        std::vector<int> idx(std::min(o.rows, 43 * 24));
+        for (size_t k = 0; k < idx.size(); k++) idx[k] = (int) k;
+        vision_image_encode_kv_sparse(ctx_omni->ctx_vision, params->cpuparams.n_threads, &ov, idx, out.data());
+        o.warm = true;
+    }
+    dup->vpm_kv_valid = false;
+    print_with_timestamp("[prof] vpm ts startup warmup ms=%.1f\n",
+        std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
+}
+
 static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * params) {
     print_with_timestamp("Duplex: encoder_thread started (Stage 2: VPM || APM)\n");
     omni_cpu_pin_thread("vpm");
     DuplexPipeline * dup = ctx_omni->duplex;
     const int hidden_size = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
+    if (dup->vpm_policy == 2 && dup->vpm_kv) {
+        duplex_vpm_kv_startup_warmup(ctx_omni, params);
+    }
 
     while (dup->running.load()) {
         DuplexEncodeReq * req = nullptr;
@@ -9773,6 +10282,12 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
             return std::chrono::duration<double, std::milli>(t1 - t0).count();
         };
 
+        if (req->slot) {
+            duplex_vpm_slot(ctx_omni, params, req);
+            delete packet;
+            delete req;
+            continue;
+        }
         if (req->image_only) {
             dup->early_vpm_ms = vpm_task();
             duplex_print_encoder_work("vpm", req->index, dup->early_vpm_ms, vpm_htp);
@@ -10349,6 +10864,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                                            hidden_states, hidden_states + llm_n_embd);
                 jl++;
                 current_chunk_tokens++;
+                if (current_chunk_tokens == 1) {
+                    print_with_timestamp("[prof] llm first text token ms=%.1f\n",
+                                         std::chrono::duration<double, std::milli>(
+                                             std::chrono::high_resolution_clock::now() - t_dec_begin).count());
+                }
                 if (max_chunk_tokens > 0 && current_chunk_tokens >= max_chunk_tokens) {
                     chunk_limit_reached = true;
                 }
@@ -10629,6 +11149,7 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
             dup->llm_cv.notify_all();  // encoder 在等 prefill_queue 腾位
 
             if (packet) {
+                dup->llm_busy.store(true);
                 duplex_npu_arb_prefill_hold();
                 // Stage 3: 先试 fused（1 次 llama_decode），失败回退到老 5-7 段路径。
                 if (!duplex_do_prefill_one_fused(ctx_omni, params, packet, hidden_size)) {
@@ -10642,15 +11163,42 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
 
         // ---- Phase 2: decode ----
         if (!ctx_omni->break_event.load()) {
+            const auto t_dec = std::chrono::high_resolution_clock::now();
+            dup->dec_start_tick.store(t_dec.time_since_epoch().count());
             bool ok = duplex_do_decode(ctx_omni, params,
                                        decode_req->debug_dir, decode_req->round_idx);
             decode_req->ok.store(ok);
+            if (!ctx_omni->ended_with_listen.load()) {
+                using clk = std::chrono::high_resolution_clock;
+                const clk::time_point t_end = clk::now();
+                double d = std::chrono::duration<double, std::milli>(t_end - t_dec).count();
+                const int64_t s_tick = dup->vpm_run_s.load(), e_tick = dup->vpm_run_e.load();
+                if (dup->vpm_solo && s_tick) {
+                    // 和 VPM 重叠的 ov ms 里只做了 ov * speed 的单跑工作
+                    const clk::time_point e = e_tick ? clk::time_point{clk::duration(e_tick)} : t_end;
+                    const double ov = std::chrono::duration<double, std::milli>(std::min(t_end, e) - std::max(t_dec, clk::time_point{clk::duration(s_tick)})).count();
+                    if (ov > 0.0) d -= ov * (1.0 - duplex_decode_speed(dup->vpm_run_rows.load()));
+                }
+                std::lock_guard<std::mutex> lk(dup->dec_hist_mtx);
+                dup->speak_dec_ms.push_back(d);
+                if (dup->speak_dec_ms.size() > 3) dup->speak_dec_ms.erase(dup->speak_dec_ms.begin());
+                dup->speak_run.fetch_add(1);
+            } else {
+                dup->speak_run.store(0);
+            }
         } else {
             duplex_drop_spec_speak(ctx_omni);
             decode_req->ok.store(false);
         }
         decode_req->done.store(true);
         dup->decode_done_cv.notify_all();
+        if (dup->llm_busy.load()) {
+            {
+                std::lock_guard<std::mutex> lk(dup->gap_mtx);
+                dup->llm_busy.store(false);
+            }
+            dup->gap_cv.notify_all();
+        }
     }
     print_with_timestamp("Duplex: llm_thread stopped\n");
 }
@@ -10698,7 +11246,9 @@ static bool duplex_prefill(omni_context * ctx_omni,
 // 提前提交一帧的图片：encoder 线程按队列顺序立即做 VPM，结果给它之后的下一个帧请求。
 // 不计入 in_flight_prefill（没有对应的 LLM prefill）。
 static void duplex_push_image(omni_context * ctx_omni, const std::string & img_fname,
-                              int index, int max_slice_nums) {
+                              int index, int max_slice_nums, bool slot = false,
+                              std::chrono::high_resolution_clock::time_point chunk_start = {},
+                              std::chrono::high_resolution_clock::time_point chunk_end = {}) {
     DuplexPipeline * dup = ctx_omni->duplex;
 
     DuplexEncodeReq * req = new DuplexEncodeReq();
@@ -10706,6 +11256,9 @@ static void duplex_push_image(omni_context * ctx_omni, const std::string & img_f
     req->index          = index;
     req->max_slice_nums = max_slice_nums;
     req->image_only     = true;
+    req->slot           = slot;
+    req->chunk_start    = chunk_start;
+    req->chunk_end      = chunk_end;
 
     {
         std::unique_lock<std::mutex> lk(dup->encoder_mtx);
@@ -11883,6 +12436,8 @@ struct OmniDuplexPendingFrame {
     int64_t frame_id;
     std::chrono::high_resolution_clock::time_point t_push;
     bool image_only = false;  // omni_duplex_push_image：frame_id 是它所属的下一帧的 id
+    bool slot = false;        // omni_duplex_push_image_slot
+    std::chrono::high_resolution_clock::time_point chunk_start, chunk_end;
 };
 
 struct OmniDuplexInflightFrame {
@@ -11937,7 +12492,7 @@ static void duplex_session_prefill_worker_func(omni_context * ctx_omni) {
         sess->pending_cv.notify_all();
 
         if (pf.image_only) {
-            duplex_push_image(ctx_omni, pf.frame.img_fname, (int)pf.frame_id, pf.frame.max_slice_nums);
+            duplex_push_image(ctx_omni, pf.frame.img_fname, (int)pf.frame_id, pf.frame.max_slice_nums, pf.slot, pf.chunk_start, pf.chunk_end);
             continue;
         }
 
@@ -12071,6 +12626,7 @@ int64_t omni_duplex_push_frame(struct omni_context * ctx_omni,
     pf.frame    = frame;
     pf.frame_id = sess->frame_id_counter.fetch_add(1) + 1;  // chunk 0 已被 session_begin 占用
     pf.t_push   = std::chrono::high_resolution_clock::now();
+    print_with_timestamp("[prof] push frame=%lld\n", (long long) pf.frame_id);
 
     {
         std::unique_lock<std::mutex> lk(sess->pending_mtx);
@@ -12097,6 +12653,34 @@ bool omni_duplex_push_image(struct omni_context * ctx_omni,
     pf.frame.max_slice_nums = max_slice_nums;
     pf.frame_id             = sess->frame_id_counter.load() + 1;
     pf.image_only           = true;
+
+    {
+        std::unique_lock<std::mutex> lk(sess->pending_mtx);
+        sess->pending_cv.wait(lk, [&]{
+            return sess->pending_frames.size() < DuplexSession::PENDING_MAX || !sess->running.load();
+        });
+        if (!sess->running.load()) return false;
+        sess->pending_frames.push(std::move(pf));
+    }
+    sess->pending_cv.notify_all();
+    return true;
+}
+
+bool omni_duplex_push_image_slot(struct omni_context * ctx_omni,
+                                 const std::string & img_fname,
+                                 std::chrono::high_resolution_clock::time_point chunk_start,
+                                 std::chrono::high_resolution_clock::time_point chunk_end) {
+    if (!ctx_omni || !ctx_omni->duplex_session) return false;
+    DuplexSession * sess = ctx_omni->duplex_session;
+    if (!sess->running.load()) return false;
+
+    OmniDuplexPendingFrame pf;
+    pf.frame.img_fname = img_fname;
+    pf.frame_id    = sess->frame_id_counter.load() + 1;
+    pf.image_only  = true;
+    pf.slot        = true;
+    pf.chunk_start = chunk_start;
+    pf.chunk_end   = chunk_end;
 
     {
         std::unique_lock<std::mutex> lk(sess->pending_mtx);

@@ -236,7 +236,8 @@ static void duplex_perf_run(struct omni_context * ctx_omni,
                             int cnt,
                             int stream_interval_ms,
                             int img_lead_ms,
-                            int wait_frame_ms) {
+                            int wait_frame_ms,
+                            bool vpm_slot) {
     printf("\n=== Duplex perf: %d chunks, interval=%dms, img lead=%dms ===\n", cnt, stream_interval_ms, img_lead_ms);
 
     std::vector<OmniDuplexFrame> frames(cnt);
@@ -263,10 +264,19 @@ static void duplex_perf_run(struct omni_context * ctx_omni,
     std::thread producer([&]() {
         // 图片在 chunk 结束前 img_lead_ms 读入并先编码；chunk 结束时只送音频。
         // 时间表整体后移 img_lead_ms，第一个 chunk 的图片也在会话开始之后
+        // --vpm-slot：第 il 帧是 chunk il 开始时刻 t_il 采集的，在 t_il 提交（omni_duplex_push_image_slot），
+        // encoder 在 chunk 结束前自己选 VPM 的启动时刻
+        if (vpm_slot) img_lead_ms = stream_interval_ms;
         auto t_start = std::chrono::high_resolution_clock::now() + std::chrono::milliseconds(img_lead_ms);
         for (int il = 0; il < cnt && !g_is_interrupted; ++il) {
             OmniDuplexFrame frame = frames[il];
-            if (img_lead_ms > 0 && !frame.img_fname.empty()) {
+            if (vpm_slot && !frame.img_fname.empty()) {
+                const auto t_end = t_start + std::chrono::milliseconds((int64_t)il * stream_interval_ms);
+                const auto t_beg = t_end - std::chrono::milliseconds(stream_interval_ms);
+                std::this_thread::sleep_until(t_beg);
+                omni_duplex_push_image_slot(ctx_omni, frame.img_fname, t_beg, t_end);
+                frame.img_fname.clear();
+            } else if (img_lead_ms > 0 && !frame.img_fname.empty()) {
                 std::this_thread::sleep_until(
                     t_start + std::chrono::milliseconds((int64_t)il * stream_interval_ms - img_lead_ms));
                 omni_duplex_push_image(ctx_omni, frame.img_fname, frame.max_slice_nums);
@@ -371,6 +381,7 @@ static void show_usage(const char * prog_name) {
         "                      (默认: duplex_omni_test_case 共 36 帧)\n"
         "  --stream-interval <ms>  push frame 的最小间隔 (默认 1000=模拟真实流式)\n"
         "  --img-lead-ms <ms>      每帧图片在 chunk 结束(push 音频)前多少 ms 提交并先做 VPM (默认 500;0=与音频一起)\n"
+        "  --vpm-slot              每帧图片在 chunk 开始时提交,encoder 自选 VPM 启动时刻 (OMNI_VPM_TS_*)\n"
         "  --drain-idle-ms <ms>    末尾 TTS 排空的连续空闲判据 (默认 3000;CPU 上建议 60000,\n"
         "                          声码器单块 10-18s,过短会把在计算的音频块误判为结束)\n"
         "  --drain-max-ms <ms>     末尾 TTS 排空的总超时上限 (默认 120000;超时 JSON drain=false)\n"
@@ -404,6 +415,7 @@ int main(int argc, char ** argv) {
     bool run_test = false;
     int  stream_interval_ms = 1000;  // 默认模拟真实 1s 流式输入
     int  img_lead_ms = 500;          // 视频帧取 chunk 中点那一刻：chunk 结束前 500 ms 提交图片
+    bool vpm_slot = false;           // 图像槽位模式（见 duplex_perf_run）
     // 末尾 TTS 排空参数:默认值与 omni.h 的 omni_duplex_drain_tts_audio 缺省一致;
     // CPU 上声码器单块 10-18s,默认 idle 3s 会把在算的块误判为结束,由 run_test.sh 调大
     int  drain_idle_ms = 3000;
@@ -501,6 +513,7 @@ int main(int argc, char ** argv) {
         else if (arg == "--drain-max-ms"  && i + 1 < argc) { drain_max_ms  = std::atoi(argv[++i]); }
         else if (arg == "--wait-frame-ms" && i + 1 < argc) { wait_frame_ms = std::atoi(argv[++i]); }
         else if (arg == "--img-lead-ms" && i + 1 < argc) { img_lead_ms = std::atoi(argv[++i]); }
+        else if (arg == "--vpm-slot") { vpm_slot = true; }
         else {
             fprintf(stderr, "Unknown argument: %s\n", arg.c_str());
             show_usage(argv[0]);
@@ -617,7 +630,8 @@ int main(int argc, char ** argv) {
                     run_test ? test_count  : default_count,
                     stream_interval_ms,
                     img_lead_ms,
-                    wait_frame_ms);
+                    wait_frame_ms,
+                    vpm_slot);
 
     // 等所有 speak 帧的 audio 落盘（audio_output_cb 也会在这期间继续触发）。
     // [2026-10-12] 接住返回值:超时说明音频可能被截断,记入 g_perf.drain_ok → JSON drain 字段
