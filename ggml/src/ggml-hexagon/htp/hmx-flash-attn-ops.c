@@ -2068,12 +2068,13 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
     const size_t g_br = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
 
-    // the KV blocks end with the columns the mask attends to (Bc stays that of the whole KV length)
+    // the KV blocks in which every column is masked add exactly zero: skip them; the other blocks keep their width
     if (mask && (mask->flags & HTP_TENSOR_COMPUTE)) {
         hex_l2flush((void *) mask->data, mask->size);
     }
-    const uint32_t n_kv         = mask && nek1 % 64 == 0 ? hmx_fa_mask_kv_len(mask, neq1, nek1) : nek1;
-    const uint32_t n_kv_blocks  = (n_kv + Bc - 1) / Bc;
+    const uint32_t n_kv         = nek1;
+    const uint32_t kv_attended  = mask && nek1 % 64 == 0 ? hmx_fa_mask_kv_len(mask, neq1, nek1) : nek1;
+    const uint32_t n_kv_blocks  = (kv_attended + Bc - 1) / Bc;
     const bool     use_pipeline = (n_kv_blocks >= FA_MIN_KV_BLOCKS && n_threads >= 2);
 
     FARF(HIGH, "hmx-fa: neq1=%u nek1=%u DK=%u DV=%u G=%u Br=%zu Bc=%zu g_br=%zu n_kv_blocks=%u pipeline=%d vtcm=%zu",
