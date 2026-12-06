@@ -974,7 +974,20 @@ ggml_tensor * fmCausalConditionalCFM::build_forward_chunk_graph(ggml_context *  
         const int     step = step_idx - 1;
         ggml_tensor * x_in = ggml_concat(ctx, x, x, 2);
         ggml_tensor * t_embed = nullptr;
-        if (cache_in != nullptr && cache_in->t_freq != nullptr) {
+        std::vector<ggml_tensor *> step_ada;
+        ggml_tensor * step_ada_final = nullptr;
+        if (cache_in != nullptr && cache_in->ada_blk != nullptr && cache_in->ada_final != nullptr) {
+            step_ada.resize((std::size_t) depth);
+            ggml_tensor * ab = cache_in->ada_blk;
+            for (int bi = 0; bi < depth; ++bi) {
+                const size_t slot = (size_t) step * depth + bi;
+                step_ada[(std::size_t) bi] =
+                    ggml_view_3d(ctx, ab, ab->ne[0], ab->ne[1], ab->ne[2], ab->nb[1], ab->nb[2], slot * ab->nb[3]);
+            }
+            ggml_tensor * af = cache_in->ada_final;
+            step_ada_final =
+                ggml_view_3d(ctx, af, af->ne[0], af->ne[1], af->ne[2], af->nb[1], af->nb[2], (size_t) step * af->nb[3]);
+        } else if (cache_in != nullptr && cache_in->t_freq != nullptr) {
             ggml_tensor * t_freq = cache_in->t_freq;
             t_embed              = estimator_->timestep_embedder()->build_mlp_graph(
                 ctx, ggml_view_2d(ctx, t_freq, t_freq->ne[0], t_freq->ne[1], t_freq->nb[1], step * t_freq->nb[2]));
@@ -1019,7 +1032,8 @@ ggml_tensor * fmCausalConditionalCFM::build_forward_chunk_graph(ggml_context *  
         std::vector<ggml_tensor *> new_att_vec;
         ggml_tensor * dphi_all = estimator_->build_forward_chunk_graph_pre(
             ctx, x_in, cond_cat, t_embed, prev_cnn_cache, prev_att_cache, new_cnn_vec, new_att_vec,
-            k_cache != nullptr ? step_kv.data() : nullptr);
+            k_cache != nullptr ? step_kv.data() : nullptr, step_ada.empty() ? nullptr : step_ada.data(),
+            step_ada_final);
         ggml_tensor * dphi_main = ggml_view_3d(ctx, dphi_all, C, T, B, dphi_all->nb[1], dphi_all->nb[2], 0);
         const size_t  offset_cfg = static_cast<size_t>(B) * dphi_all->nb[2];
         ggml_tensor * dphi_cfg   = ggml_view_3d(ctx, dphi_all, C, T, B, dphi_all->nb[1], dphi_all->nb[2], offset_cfg);
@@ -1475,7 +1489,9 @@ ggml_tensor * fmDiT::build_blocks_forward_chunk_graph(ggml_context *            
                                                       const std::vector<ggml_tensor *> & prev_att_cache,
                                                       std::vector<ggml_tensor *> &       new_cnn_cache,
                                                       std::vector<ggml_tensor *> &       new_att_cache,
-                                                      const fmAttnKV *                   kv) const {
+                                                      const fmAttnKV *                   kv,
+                                                      ggml_tensor * const *              ada_blk,
+                                                      ggml_tensor *                      ada_final) const {
     const int64_t T = x->ne[1];
     const int64_t B = x->ne[2];
     (void) B;
@@ -1497,11 +1513,12 @@ ggml_tensor * fmDiT::build_blocks_forward_chunk_graph(ggml_context *            
         ggml_tensor * this_new_cnn = nullptr;
         ggml_tensor * this_new_att = nullptr;
         x_hidden = blk->build_forward_chunk_graph(ctx, x_hidden, t_embed, prev_cnn, prev_att, mask, &this_new_cnn,
-                                                  &this_new_att, kv != nullptr ? &kv[i] : nullptr);
+                                                  &this_new_att, kv != nullptr ? &kv[i] : nullptr,
+                                                  ada_blk != nullptr ? ada_blk[i] : nullptr);
         new_cnn_cache.push_back(this_new_cnn);
         new_att_cache.push_back(this_new_att);
     }
-    ggml_tensor * y = final_layer_->build_forward_graph(ctx, x_hidden, t_embed);
+    ggml_tensor * y = final_layer_->build_forward_graph(ctx, x_hidden, t_embed, ada_final);
     return y;
 }
 // 构建 DiT 分块前向并更新缓存
@@ -1572,17 +1589,19 @@ ggml_tensor * fmDiT::build_forward_chunk_graph_pre(ggml_context *               
                                                    const std::vector<ggml_tensor *> & prev_att_cache,
                                                    std::vector<ggml_tensor *> &       new_cnn_cache,
                                                    std::vector<ggml_tensor *> &       new_att_cache,
-                                                   const fmAttnKV *                   kv) const {
-    if (ctx == nullptr || x == nullptr || cond_cat == nullptr || t_embed == nullptr) {
+                                                   const fmAttnKV *                   kv,
+                                                   ggml_tensor * const *              ada_blk,
+                                                   ggml_tensor *                      ada_final) const {
+    if (ctx == nullptr || x == nullptr || cond_cat == nullptr || (t_embed == nullptr && ada_blk == nullptr)) {
         new_cnn_cache.clear();
         new_att_cache.clear();
         return nullptr;
     }
-    ggml_tensor * t_embed_3d = ggml_reshape_3d(ctx, t_embed, hidden_size_, 1, t_embed->ne[1]);
+    ggml_tensor * t_embed_3d = t_embed ? ggml_reshape_3d(ctx, t_embed, hidden_size_, 1, t_embed->ne[1]) : nullptr;
     ggml_tensor * x_cat      = ggml_concat(ctx, x, cond_cat, 0);
     ggml_tensor * mask       = nullptr;
     return build_blocks_forward_chunk_graph(ctx, x_cat, t_embed_3d, mask, prev_cnn_cache, prev_att_cache, new_cnn_cache,
-                                            new_att_cache, kv);
+                                            new_att_cache, kv, ada_blk, ada_final);
 }
 }  // namespace flow_matching
 }  // namespace omni
@@ -1718,6 +1737,9 @@ ggml_tensor * fmDiTBlock::build_forward_graph(ggml_context * ctx,
     x                         = ggml_add(ctx, x, x_mlp_gated);
     return x;
 }
+ggml_tensor * fmDiTBlock::build_ada_graph(ggml_context * ctx, ggml_tensor * c) const {
+    return build_linear(ctx, build_silu(ctx, c), ada_weight_, ada_bias_);
+}
 // 构建 DiT block 分块前向并更新缓存
 ggml_tensor * fmDiTBlock::build_forward_chunk_graph(ggml_context *   ctx,
                                                     ggml_tensor *    x,
@@ -1727,12 +1749,12 @@ ggml_tensor * fmDiTBlock::build_forward_chunk_graph(ggml_context *   ctx,
                                                     ggml_tensor *    mask,
                                                     ggml_tensor **   new_cnn_cache,
                                                     ggml_tensor **   new_att_cache,
-                                                    const fmAttnKV * kv) const {
-    if (x == nullptr || c == nullptr) {
+                                                    const fmAttnKV * kv,
+                                                    ggml_tensor *    ada_pre) const {
+    if (x == nullptr || (c == nullptr && ada_pre == nullptr)) {
         return nullptr;
     }
-    ggml_tensor * c_silu  = build_silu(ctx, c);
-    ggml_tensor * ada_out = build_linear(ctx, c_silu, ada_weight_, ada_bias_);
+    ggml_tensor * ada_out = ada_pre ? ada_pre : build_ada_graph(ctx, c);
     ggml_tensor * chunks[9];
     fm_dit_blk_split_into_9_chunks(ctx, ada_out, hidden_size_, chunks);
     ggml_tensor * shift_msa  = chunks[0];
@@ -1791,15 +1813,17 @@ void fmFinalLayer::set_parameters(ggml_tensor * ada_weight,
     linear_weight_ = linear_weight;
     linear_bias_   = linear_bias;
 }
+ggml_tensor * fmFinalLayer::build_ada_graph(ggml_context * ctx, ggml_tensor * c) const {
+    return build_linear(ctx, build_silu(ctx, c), ada_weight_, ada_bias_);
+}
 // 构建 final layer 的计算图
-ggml_tensor * fmFinalLayer::build_forward_graph(ggml_context * ctx, ggml_tensor * x, ggml_tensor * c) const {
+ggml_tensor * fmFinalLayer::build_forward_graph(ggml_context * ctx, ggml_tensor * x, ggml_tensor * c, ggml_tensor * ada_pre) const {
     const int64_t C = x->ne[0];
     const int64_t T = x->ne[1];
     const int64_t B = x->ne[2];
     (void) T;
     (void) B;
-    ggml_tensor * c_silu = build_silu(ctx, c);
-    ggml_tensor * ada_out = build_linear(ctx, c_silu, ada_weight_, ada_bias_);
+    ggml_tensor * ada_out = ada_pre ? ada_pre : build_ada_graph(ctx, c);
     const int64_t half = C;
     const size_t  nb0  = ada_out->nb[0];
     const size_t  nb1  = ada_out->nb[1];
@@ -8797,6 +8821,8 @@ struct flowGGUFModelRunner::streamSession {
     ggml_tensor * est_k_cache    = nullptr;
     ggml_tensor * est_v_cache    = nullptr;
     ggml_tensor * est_t_freq     = nullptr;  // init_from_host_caches: timestep frequency embedding (fmCFMCache::t_freq)
+    ggml_tensor * est_ada_blk    = nullptr;  // precomputed adaLN for all steps and blocks
+    ggml_tensor * est_ada_final  = nullptr;  // precomputed adaLN for final layer across all steps
     ggml_tensor * out_feat_nonlast_ctb = nullptr;
     ggml_tensor * out_feat_last_ctb    = nullptr;
     ggml_cgraph * gf_setup   = nullptr;
@@ -9662,6 +9688,13 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         sess_->est_t_freq  = ggml_new_tensor_3d(
             sess_->ctx, GGML_TYPE_F32, loader_.decoder()->estimator()->timestep_embedder()->frequency_embedding_size(),
             2 * B, n_timesteps);
+        if (loader_.backend_cpu()) {
+            const auto * est = loader_.decoder()->estimator().get();
+            const int64_t hs = est->hidden_size();
+            const int64_t dp = (int64_t) est->blocks().size();
+            sess_->est_ada_blk   = ggml_new_tensor_4d(sess_->ctx, GGML_TYPE_F32, 9 * hs, 1, 2 * B, n_timesteps * dp);
+            sess_->est_ada_final = ggml_new_tensor_4d(sess_->ctx, GGML_TYPE_F32, 2 * hs, 1, 2 * B, n_timesteps);
+        }
         if (!sess_->conf_cnn_cache || !sess_->conf_att_cache || !sess_->est_cnn_cache || !sess_->est_k_cache ||
             !sess_->est_v_cache || !sess_->est_t_freq) {
             sess_->clear();
@@ -9674,6 +9707,10 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         ggml_set_output(sess_->est_k_cache);
         ggml_set_output(sess_->est_v_cache);
         ggml_set_output(sess_->est_t_freq);
+        if (sess_->est_ada_blk) {
+            ggml_set_output(sess_->est_ada_blk);
+            ggml_set_output(sess_->est_ada_final);
+        }
         flow_matching::fmCFMCache est_in;
         est_in.clear();
         est_in.cnn_cache  = sess_->est_cnn_cache;
@@ -9681,6 +9718,8 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         est_in.v_cache    = sess_->est_v_cache;
         est_in.kv_t_cache = L;
         est_in.t_freq     = sess_->est_t_freq;
+        est_in.ada_blk    = sess_->est_ada_blk;
+        est_in.ada_final  = sess_->est_ada_final;
         flow_matching::fmCFMCache est_out_nonlast;
         est_out_nonlast.clear();
         // the encoder writes the conformer attention cache in place (conformer_att_cache_writes)
@@ -9728,9 +9767,9 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         if (loader_.backend_cpu()) {
             sess_->buf_state_dev = runner_alloc_tensors(ggml_backend_get_default_buffer_type(loader_.backend()),
                                                         { sess_->est_cnn_cache, sess_->est_k_cache, sess_->est_v_cache,
-                                                          sess_->est_t_freq, sess_->conf_cnn_cache,
-                                                          sess_->conf_att_cache, sess_->chunk_token_ids_tb,
-                                                          sess_->spk_cb });
+                                                          sess_->est_t_freq, sess_->est_ada_blk, sess_->est_ada_final,
+                                                          sess_->conf_cnn_cache, sess_->conf_att_cache,
+                                                          sess_->chunk_token_ids_tb, sess_->spk_cb });
             if (!sess_->buf_state_dev) {
                 sess_->clear();
                 return false;
@@ -9805,6 +9844,47 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
             }
         }
         backend_tensor_set(loader_.backend(), sess_->est_t_freq, t_freq.data(), t_freq.size() * sizeof(float));
+    }
+    if (sess_->est_ada_blk && sess_->est_ada_final) {
+        // Precompute adaLN outputs for all ODE steps and blocks once on the device
+        ggml_init_params p{};
+        p.mem_size   = 16ull * 1024ull * 1024ull;
+        p.mem_buffer = nullptr;
+        p.no_alloc   = true;
+        ggml_context * pctx = ggml_init(p);
+        ggml_cgraph *  pgf  = ggml_new_graph_custom(pctx, 4096, false);
+        const auto *   est  = loader_.decoder()->estimator().get();
+        const int      dp   = (int) est->blocks().size();
+        ggml_tensor *  tf   = sess_->est_t_freq;
+        ggml_tensor *  ab   = sess_->est_ada_blk;
+        ggml_tensor *  af   = sess_->est_ada_final;
+        for (int step = 0; step < n_timesteps; ++step) {
+            ggml_tensor * t_emb = est->timestep_embedder()->build_mlp_graph(
+                pctx, ggml_view_2d(pctx, tf, tf->ne[0], tf->ne[1], tf->nb[1], (size_t) step * tf->nb[2]));
+            ggml_tensor * t_3d = ggml_reshape_3d(pctx, t_emb, est->hidden_size(), 1, t_emb->ne[1]);
+            for (int bi = 0; bi < dp; ++bi) {
+                ggml_tensor * ada  = est->blocks()[(size_t) bi]->build_ada_graph(pctx, t_3d);
+                const size_t  slot = (size_t) step * dp + bi;
+                ggml_tensor * dst  = ggml_view_3d(pctx, ab, ab->ne[0], ab->ne[1], ab->ne[2], ab->nb[1], ab->nb[2],
+                                                  slot * ab->nb[3]);
+                ggml_build_forward_expand(pgf, ggml_cpy(pctx, ada, dst));
+            }
+            ggml_tensor * adaf = est->final_layer()->build_ada_graph(pctx, t_3d);
+            ggml_tensor * dstf = ggml_view_3d(pctx, af, af->ne[0], af->ne[1], af->ne[2], af->nb[1], af->nb[2],
+                                              (size_t) step * af->nb[3]);
+            ggml_build_forward_expand(pgf, ggml_cpy(pctx, adaf, dstf));
+        }
+        ggml_gallocr_t palloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(loader_.backend()));
+        if (!ggml_gallocr_alloc_graph(palloc, pgf) ||
+            ggml_backend_graph_compute(loader_.backend(), pgf) != GGML_STATUS_SUCCESS) {
+            ggml_gallocr_free(palloc);
+            ggml_free(pctx);
+            sess_->clear();
+            return false;
+        }
+        ggml_backend_synchronize(loader_.backend());
+        ggml_gallocr_free(palloc);
+        ggml_free(pctx);
     }
     if (runner_backend_is_device(loader_.backend())) {
         ggml_backend_synchronize(loader_.backend());
