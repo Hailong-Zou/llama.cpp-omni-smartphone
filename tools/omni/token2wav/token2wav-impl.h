@@ -261,6 +261,10 @@ struct fmCFMCache {
     // input only: precomputed adaLN outputs of all ODE steps and blocks
     ggml_tensor * ada_blk    = nullptr;  // [9 * hidden_size, 1, B_total, steps * depth]
     ggml_tensor * ada_final  = nullptr;  // [2 * hidden_size, 1, B_total, steps]
+    // input only: cnn_cache laid out as [C, pad, B_total, 2 * steps * depth] written in place
+    bool                       cnn_cache_in_place = false;
+    // output only: in-place CPY nodes updating cnn_cache when cnn_cache_in_place is true
+    std::vector<ggml_tensor *> cnn_cache_writes;
     void clear() {
         n_time = depth = num_heads = head_dim = 0;
         cnn_cache                             = nullptr;
@@ -271,6 +275,8 @@ struct fmCFMCache {
         t_freq                                = nullptr;
         ada_blk                               = nullptr;
         ada_final                             = nullptr;
+        cnn_cache_in_place                    = false;
+        cnn_cache_writes.clear();
     }
 };
 class fmCausalConditionalCFM {
@@ -325,7 +331,8 @@ class fmCausalConv1d {
     ggml_tensor * build_forward_chunk_graph(ggml_context * ctx,
                                             ggml_tensor *  x,
                                             ggml_tensor *  cnn_cache,
-                                            ggml_tensor ** new_cache) const;
+                                            ggml_tensor ** new_cache,
+                                            bool           in_place_cache = false) const;
     int in_channels() const { return in_channels_; }
     int out_channels() const { return out_channels_; }
     int kernel_size() const { return kernel_size_; }
@@ -427,9 +434,10 @@ class fmDiT {
                                                 const std::vector<ggml_tensor *> & prev_att_cache,
                                                 std::vector<ggml_tensor *> &       new_cnn_cache,
                                                 std::vector<ggml_tensor *> &       new_att_cache,
-                                                const fmAttnKV *                   kv        = nullptr,
-                                                ggml_tensor * const *              ada_blk   = nullptr,
-                                                ggml_tensor *                      ada_final = nullptr) const;
+                                                const fmAttnKV *                   kv         = nullptr,
+                                                ggml_tensor * const *              ada_blk    = nullptr,
+                                                ggml_tensor *                      ada_final  = nullptr,
+                                                std::vector<ggml_tensor *> *       cnn_writes = nullptr) const;
     ggml_tensor * build_blocks_forward_chunk_graph(ggml_context *                     ctx,
                                                    ggml_tensor *                      x,
                                                    ggml_tensor *                      t_embed,
@@ -438,9 +446,10 @@ class fmDiT {
                                                    const std::vector<ggml_tensor *> & prev_att_cache,
                                                    std::vector<ggml_tensor *> &       new_cnn_cache,
                                                    std::vector<ggml_tensor *> &       new_att_cache,
-                                                   const fmAttnKV *                   kv        = nullptr,
-                                                   ggml_tensor * const *              ada_blk   = nullptr,
-                                                   ggml_tensor *                      ada_final = nullptr) const;
+                                                   const fmAttnKV *                   kv         = nullptr,
+                                                   ggml_tensor * const *              ada_blk    = nullptr,
+                                                   ggml_tensor *                      ada_final  = nullptr,
+                                                   std::vector<ggml_tensor *> *       cnn_writes = nullptr) const;
   private:
     int   in_channels_;
     int   out_channels_;
@@ -507,16 +516,17 @@ class fmDiTBlock {
                                       ggml_tensor *  c,
                                       ggml_tensor *  attn_mask) const;
     ggml_tensor * build_ada_graph(ggml_context * ctx, ggml_tensor * c) const;
-    ggml_tensor * build_forward_chunk_graph(ggml_context *   ctx,
-                                            ggml_tensor *    x,
-                                            ggml_tensor *    c,
-                                            ggml_tensor *    cnn_cache,
-                                            ggml_tensor *    att_cache,
-                                            ggml_tensor *    mask,
-                                            ggml_tensor **   new_cnn_cache,
-                                            ggml_tensor **   new_att_cache,
-                                            const fmAttnKV * kv      = nullptr,
-                                            ggml_tensor *    ada_pre = nullptr) const;
+    ggml_tensor * build_forward_chunk_graph(ggml_context *               ctx,
+                                            ggml_tensor *                x,
+                                            ggml_tensor *                c,
+                                            ggml_tensor *                cnn_cache,
+                                            ggml_tensor *                att_cache,
+                                            ggml_tensor *                mask,
+                                            ggml_tensor **               new_cnn_cache,
+                                            ggml_tensor **               new_att_cache,
+                                            const fmAttnKV *             kv         = nullptr,
+                                            ggml_tensor *                ada_pre    = nullptr,
+                                            std::vector<ggml_tensor *> * cnn_writes = nullptr) const;
     int hidden_size() const { return hidden_size_; }
     int num_heads() const { return num_heads_; }
     int head_dim() const { return head_dim_; }
@@ -891,10 +901,11 @@ class fmCausalConvBlock {
                         ggml_tensor * ln_weight,
                         ggml_tensor * ln_bias);
     ggml_tensor * build_forward_graph(ggml_context * ctx, ggml_tensor * x, ggml_tensor * mask) const;
-    ggml_tensor * build_forward_chunk_graph(ggml_context * ctx,
-                                            ggml_tensor *  x,
-                                            ggml_tensor *  cnn_cache,
-                                            ggml_tensor ** new_cnn_cache) const;
+    ggml_tensor * build_forward_chunk_graph(ggml_context *               ctx,
+                                            ggml_tensor *                x,
+                                            ggml_tensor *                cnn_cache,
+                                            ggml_tensor **               new_cnn_cache,
+                                            std::vector<ggml_tensor *> * cnn_writes = nullptr) const;
     int in_channels() const { return in_channels_; }
     int out_channels() const { return out_channels_; }
     int kernel_size() const { return kernel_size_; }
