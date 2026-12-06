@@ -146,6 +146,43 @@ struct ggml_hexagon_opbatch;
 struct ggml_hexagon_opqueue;
 struct htp_opnode;
 
+struct ggml_hexagon_cached_batch {
+    std::vector<htp_buf_desc> h_bufs;
+    std::vector<htp_tensor>   h_tens;
+    std::vector<htp_op_desc>  h_ops;
+    std::vector<htp_opnode>   ops;
+};
+
+struct ggml_hexagon_cached_node {
+    const ggml_tensor * ptr;
+    void *              data;
+    ggml_op             op;
+    int64_t             ne[GGML_MAX_DIMS];
+    size_t              nb[GGML_MAX_DIMS];
+};
+
+struct ggml_hexagon_cached_comp {
+    int                 idx;
+    const ggml_tensor * src[GGML_MAX_SRC];
+    int32_t             op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
+};
+
+struct ggml_hexagon_cached_leaf {
+    const ggml_tensor * ptr;
+    void *              data;
+    int64_t             ne[GGML_MAX_DIMS];
+    size_t              nb[GGML_MAX_DIMS];
+};
+
+struct ggml_hexagon_cached_graph {
+    uint64_t                               buf_gen = 0;
+    int                                    n_nodes = 0;
+    std::vector<ggml_hexagon_cached_node>  nodes;
+    std::vector<ggml_hexagon_cached_comp>  comps;
+    std::vector<ggml_hexagon_cached_leaf>  leafs;
+    std::vector<ggml_hexagon_cached_batch> batches;
+};
+
 struct ggml_hexagon_session {
     std::string      name;
     remote_handle64  handle;
@@ -163,6 +200,11 @@ struct ggml_hexagon_session {
     uint32_t              rsp_seqn;   // number of batch responses read (see htp_iface_wait)
     ggml_hexagon_opbatch* op_batch;
     ggml_hexagon_opqueue* op_queue;
+
+    std::atomic<uint64_t>                      buf_gen{0};
+    std::vector<ggml_hexagon_cached_batch> *   rec_batches = nullptr;
+    ggml_hexagon_cached_graph                  graph_cache[2];
+    int                                        graph_cache_next = 0;
 
     // serializes op_batch / op_queue / dspqueue use across threads sharing this session
     std::mutex            op_mutex;
@@ -190,6 +232,7 @@ struct ggml_hexagon_session {
 
     void flush_pending(bool all = false);
     void flush_batch();
+    void submit_cached_batch(const ggml_hexagon_cached_batch & cb);
 };
 
 // ** per-thread timing (see ggml_hexagon_thread_stats)
@@ -259,10 +302,13 @@ struct ggml_hexagon_shared_buffer {
                 sess->c_name(), (void *) this->base, this->size, this->fd, pinned);
 
         this->mapped = true;
+        sess->buf_gen.fetch_add(1, std::memory_order_relaxed);
     }
 
     void unmap() {
         if (!this->mapped) return;
+
+        sess->buf_gen.fetch_add(1, std::memory_order_relaxed);
 
         if (!this->pinned) {
             // HTP might still hold a reference, tell it drop it
@@ -2086,7 +2132,9 @@ struct ggml_hexagon_opqueue {
         req.n_tensors = op_batch->n_tens;
         req.n_ops     = op_batch->n_ops;
 
-        op_cache[req.id]   = op_batch->ops;
+        if (opt_profile) {
+            op_cache[req.id] = op_batch->ops;
+        }
         start_usec[req.id] = ggml_time_us();
 
         const size_t b_size = sizeof(htp_buf_desc)  * req.n_bufs;
@@ -2131,6 +2179,39 @@ struct ggml_hexagon_opqueue {
             }
         }
 
+        return true;
+    }
+
+    bool push_raw(htp_opbatch_req & req, dspqueue_buffer & dbuf, const ggml_hexagon_cached_batch & cb) {
+        if (done.empty()) { return false; }
+
+        req.id        = done.front(); done.pop();
+        req.n_bufs    = cb.h_bufs.size();
+        req.n_tensors = cb.h_tens.size();
+        req.n_ops     = cb.h_ops.size();
+
+        if (opt_profile) {
+            op_cache[req.id] = cb.ops;
+        }
+        start_usec[req.id] = ggml_time_us();
+
+        const size_t b_size = sizeof(htp_buf_desc)  * req.n_bufs;
+        const size_t t_size = sizeof(htp_tensor)    * req.n_tensors;
+        const size_t o_size = sizeof(htp_op_desc)   * req.n_ops;
+        const size_t p_size = sizeof(htp_prof_desc) * req.n_ops;
+
+        dbuf.ptr    = shm_buf->base + (req.id * shm_blk_size);
+        dbuf.fd     = shm_buf->fd;
+        dbuf.flags  = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+        dbuf.offset = (uint8_t *) dbuf.ptr - (uint8_t *) shm_buf->base;
+        dbuf.size   = b_size + t_size + o_size + p_size;
+
+        GGML_ASSERT(dbuf.size <= shm_blk_size);
+
+        uint8_t * m_ptr = (uint8_t *) dbuf.ptr;
+        memcpy(m_ptr, cb.h_bufs.data(), b_size); m_ptr += b_size;
+        memcpy(m_ptr, cb.h_tens.data(), t_size); m_ptr += t_size;
+        memcpy(m_ptr, cb.h_ops.data(),  o_size);
         return true;
     }
 
@@ -2239,6 +2320,17 @@ void ggml_hexagon_session::flush_pending(bool all) {
 void ggml_hexagon_session::flush_batch() {
     if (op_batch->empty()) { return; }
 
+    if (this->rec_batches) {
+        ggml_hexagon_cached_batch cb;
+        cb.h_bufs.assign(op_batch->h_bufs.begin(), op_batch->h_bufs.begin() + op_batch->n_bufs);
+        cb.h_tens.assign(op_batch->h_tens.begin(), op_batch->h_tens.begin() + op_batch->n_tens);
+        cb.h_ops.assign(op_batch->h_ops.begin(),   op_batch->h_ops.begin()  + op_batch->n_ops);
+        if (opt_profile) {
+            cb.ops.assign(op_batch->ops.begin(), op_batch->ops.begin() + op_batch->n_ops);
+        }
+        this->rec_batches->push_back(std::move(cb));
+    }
+
     htp_opbatch_req req {};
     dspqueue_buffer dbuf{};
 
@@ -2253,6 +2345,23 @@ void ggml_hexagon_session::flush_batch() {
     HEX_VERBOSE("ggml-hex: %s queue-opbatch: %p size %u\n", this->c_name(), dbuf.ptr, dbuf.size);
 
     int err = dspqueue_write(this->queue, 0, 1, &dbuf, sizeof(req), (const uint8_t*) &req, DSPQUEUE_TIMEOUT);
+    if (err != 0) {
+        GGML_ABORT("ggml-hex: %s dspqueue_write failed: 0x%08x\n", this->c_name(), (unsigned) err);
+    }
+}
+
+void ggml_hexagon_session::submit_cached_batch(const ggml_hexagon_cached_batch & cb) {
+    htp_opbatch_req req {};
+    dspqueue_buffer dbuf{};
+
+    if (!op_queue->push_raw(req, dbuf, cb)) {
+        flush_pending(false);
+        op_queue->push_raw(req, dbuf, cb);
+    }
+
+    this->op_pending++;
+
+    int err = dspqueue_write(this->queue, 0, 1, &dbuf, sizeof(req), (const uint8_t *) &req, DSPQUEUE_TIMEOUT);
     if (err != 0) {
         GGML_ABORT("ggml-hex: %s dspqueue_write failed: 0x%08x\n", this->c_name(), (unsigned) err);
     }
@@ -3257,10 +3366,59 @@ static inline bool op_is_compute(ggml_tensor *node)
     return !ggml_op_is_empty(node->op) && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE);
 }
 
+static bool ggml_hexagon_cache_match(const ggml_hexagon_cached_graph & c, const ggml_cgraph * graph, uint64_t buf_gen) {
+    if (c.n_nodes != graph->n_nodes || c.buf_gen != buf_gen) {
+        return false;
+    }
+    const int n = graph->n_nodes;
+    const ggml_hexagon_cached_node * cn = c.nodes.data();
+    ggml_tensor * const * gn = graph->nodes;
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * t = gn[i];
+        if (t != cn[i].ptr || t->data != cn[i].data || t->op != cn[i].op) {
+            return false;
+        }
+        if (memcmp(t->ne, cn[i].ne, sizeof(t->ne)) != 0 || memcmp(t->nb, cn[i].nb, sizeof(t->nb)) != 0) {
+            return false;
+        }
+    }
+    for (const auto & cc : c.comps) {
+        const ggml_tensor * t = gn[cc.idx];
+        if (memcmp(t->src, cc.src, sizeof(t->src)) != 0 ||
+            memcmp(t->op_params, cc.op_params, sizeof(t->op_params)) != 0) {
+            return false;
+        }
+    }
+    for (const auto & cl : c.leafs) {
+        const ggml_tensor * t = cl.ptr;
+        if (t->data != cl.data ||
+            memcmp(t->ne, cl.ne, sizeof(t->ne)) != 0 ||
+            memcmp(t->nb, cl.nb, sizeof(t->nb)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
     HEX_VERBOSE("ggml-hex: %s graph-compute n_nodes %d\n", sess->c_name(), graph->n_nodes);
+
+    const bool can_cache = (graph->n_nodes >= 64) && !opt_verbose;
+    if (can_cache) {
+        ggml_hexagon_op_lock lock(sess);
+        const uint64_t gen = sess->buf_gen.load(std::memory_order_relaxed);
+        for (int s = 0; s < 2; ++s) {
+            if (ggml_hexagon_cache_match(sess->graph_cache[s], graph, gen)) {
+                for (const auto & cb : sess->graph_cache[s].batches) {
+                    sess->submit_cached_batch(cb);
+                }
+                sess->flush_pending(true);
+                return GGML_STATUS_SUCCESS;
+            }
+        }
+    }
 
     std::vector<htp_opnode> nodes;
     nodes.reserve(graph->n_nodes);
@@ -3511,8 +3669,14 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         nodes.push_back(std::move(node));
     }
 
+    std::vector<ggml_hexagon_cached_batch> rec;
+    uint64_t                               gen_start = 0;
     {
         ggml_hexagon_op_lock lock(sess);
+        gen_start = sess->buf_gen.load(std::memory_order_relaxed);
+        if (can_cache) {
+            sess->rec_batches = &rec;
+        }
 
         // Queue and execute
         if (opt_opstage & HTP_OPSTAGE_QUEUE) {
@@ -3523,6 +3687,53 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
         // Wait until all pending ops complete
         sess->flush();
+        sess->rec_batches = nullptr;
+
+        if (can_cache) {
+            ggml_hexagon_cached_graph & slot = sess->graph_cache[sess->graph_cache_next];
+            sess->graph_cache_next ^= 1;
+            slot.buf_gen  = gen_start;
+            slot.n_nodes  = graph->n_nodes;
+            slot.nodes.resize(graph->n_nodes);
+            slot.comps.clear();
+            slot.comps.reserve(cnodes.size());
+            std::unordered_set<const ggml_tensor *> in_graph;
+            in_graph.reserve((size_t) graph->n_nodes * 2);
+            for (int i = 0; i < graph->n_nodes; ++i) {
+                const ggml_tensor * t = graph->nodes[i];
+                in_graph.insert(t);
+                ggml_hexagon_cached_node & cn = slot.nodes[i];
+                cn.ptr  = t;
+                cn.data = t->data;
+                cn.op   = t->op;
+                memcpy(cn.ne, t->ne, sizeof(t->ne));
+                memcpy(cn.nb, t->nb, sizeof(t->nb));
+            }
+            std::unordered_set<const ggml_tensor *> seen_leaf;
+            slot.leafs.clear();
+            for (int i = 0; i < graph->n_nodes; ++i) {
+                const ggml_tensor * t = graph->nodes[i];
+                if (op_is_compute(const_cast<ggml_tensor *>(t))) {
+                    ggml_hexagon_cached_comp cc;
+                    cc.idx = i;
+                    memcpy(cc.src, t->src, sizeof(t->src));
+                    memcpy(cc.op_params, t->op_params, sizeof(t->op_params));
+                    slot.comps.push_back(cc);
+                    for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) {
+                        const ggml_tensor * st = t->src[s];
+                        if (!in_graph.count(st) && seen_leaf.insert(st).second) {
+                            ggml_hexagon_cached_leaf cl;
+                            cl.ptr  = st;
+                            cl.data = st->data;
+                            memcpy(cl.ne, st->ne, sizeof(st->ne));
+                            memcpy(cl.nb, st->nb, sizeof(st->nb));
+                            slot.leafs.push_back(cl);
+                        }
+                    }
+                }
+            }
+            slot.batches = std::move(rec);
+        }
     }
 
     return GGML_STATUS_SUCCESS;
