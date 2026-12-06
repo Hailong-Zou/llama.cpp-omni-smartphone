@@ -4246,6 +4246,203 @@ static void htp_mminit_spad(struct htp_ops_context * octx,
     octx->dst_spad.size  = octx->dst_spad.size_per_thread * octx->n_threads;
 }
 
+// Small matmuls with per-batch F16 weights (attention scores and values),
+// dst[b][m][n] = sum_k src1[b][m][k] * src0[b][n][k]. A unit is 64 columns n of one batch, all rows m. Its 64 weight rows go by DMA to VTCM and are transposed to K
+// vectors of 64 columns; 8 rows m at a time accumulate W^T[k] * splat(src1[m][k]) in F32, 2 k per step, with no
+// horizontal sums. The src1 rows, converted to F16, are read by scalar loads from a per-thread DDR buffer (scalar
+// loads from VTCM are slow). The DMA of the next unit's weights and src1 rows overlaps the current unit.
+#define HVX_KMAJ_MAX_K 384
+
+static uint16_t hvx_kmaj_a16[HTP_MAX_NTHREADS][8 * HVX_KMAJ_MAX_K] __attribute__((aligned(128)));
+
+struct hvx_kmaj_ctx {
+    struct htp_ops_context * octx;
+    uint8_t * vtcm_work;
+    size_t    work_per_thread;
+    size_t    k_str;      // F16 row bytes: weights in VTCM, src1 in hvx_kmaj_a16
+    size_t    k_in_str;   // F32 src1 row bytes in VTCM
+    size_t    w_raw_sz;
+    size_t    a_stage_sz;
+    size_t    o_buf_sz;
+    uint32_t  K, N, M, n_kt, n_groups, n_units;
+};
+
+// 64 x 64 halfword transpose: row r (vectors in_stride bytes apart) lane c -> out[c] lane r. Six shuffle rounds over
+// the vector pairs (i, i + 32), through two VTCM buffers.
+static void hvx_transpose_64x64_f16(const uint8_t * in, size_t in_stride, HVX_Vector * out, HVX_Vector * t0,
+                                    HVX_Vector * t1) {
+    for (int i = 0; i < 32; ++i) {
+        const HVX_VectorPair p = Q6_W_vshuff_VVR(*(const HVX_Vector *) (in + (i + 32) * in_stride),
+                                                 *(const HVX_Vector *) (in + i * in_stride), -2);
+        t0[2 * i]     = Q6_V_lo_W(p);
+        t0[2 * i + 1] = Q6_V_hi_W(p);
+    }
+    const HVX_Vector * src = t0;
+    for (int round = 1; round < 6; ++round) {
+        HVX_Vector * dst = round == 5 ? out : ((round & 1) ? t1 : t0);
+        for (int i = 0; i < 32; ++i) {
+            const HVX_VectorPair p = Q6_W_vshuff_VVR(src[i + 32], src[i], -2);
+            dst[2 * i]     = Q6_V_lo_W(p);
+            dst[2 * i + 1] = Q6_V_hi_W(p);
+        }
+        src = dst;
+    }
+}
+
+// accumulators: lo = even columns, hi = odd columns; stored as 64 consecutive floats
+static inline void hvx_kmaj_store(HVX_VectorPair acc, uint8_t * o) {
+    const HVX_VectorPair s = Q6_W_vshuff_VVR(Q6_V_hi_W(acc), Q6_V_lo_W(acc), -4);
+    ((HVX_Vector *) o)[0] = Q6_V_lo_W(s);
+    ((HVX_Vector *) o)[1] = Q6_V_hi_W(s);
+}
+
+static void hvx_kmaj_rows8(const HVX_Vector * wt, const uint32_t * a, uint32_t a_str, uint32_t K, uint8_t * o) {
+    HVX_VectorPair c[8];
+    for (int j = 0; j < 8; ++j) {
+        c[j] = Q6_W_vzero();
+    }
+    for (uint32_t k = 0; k < K; k += 2) {
+        const HVX_Vector w0 = wt[k];
+        const HVX_Vector w1 = wt[k + 1];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t v = a[j * a_str + k / 2];
+            c[j] = hvx_vec_mpyacc_f32_f16(c[j], w0, Q6_V_vsplat_R((v & 0xffff) | (v << 16)));
+            c[j] = hvx_vec_mpyacc_f32_f16(c[j], w1, Q6_V_vsplat_R((v >> 16) | (v & 0xffff0000)));
+        }
+    }
+    for (int j = 0; j < 8; ++j) {
+        hvx_kmaj_store(c[j], o + j * 256);
+    }
+}
+
+static void hvx_kmaj_row1(const HVX_Vector * wt, const uint32_t * a, uint32_t K, uint8_t * o) {
+    HVX_VectorPair c = Q6_W_vzero();
+    for (uint32_t k = 0; k < K; k += 2) {
+        const uint32_t v = a[k / 2];
+        c = hvx_vec_mpyacc_f32_f16(c, wt[k], Q6_V_vsplat_R((v & 0xffff) | (v << 16)));
+        c = hvx_vec_mpyacc_f32_f16(c, wt[k + 1], Q6_V_vsplat_R((v >> 16) | (v & 0xffff0000)));
+    }
+    hvx_kmaj_store(c, o);
+}
+
+static void hvx_kmaj_push_in(const struct hvx_kmaj_ctx * c, dma_queue * q, uint32_t u, uint8_t * w_raw, uint8_t * a_stage) {
+    const struct htp_tensor * src0 = c->octx->src[0];
+    const struct htp_tensor * src1 = c->octx->src[1];
+    const uint32_t b  = u / c->n_groups;
+    const uint32_t n0 = u % c->n_groups * 64;
+    dma_queue_push(q, dma_make_ptr(w_raw, (const uint8_t *) src0->data + b * src0->nb[2] + n0 * src0->nb[1]), c->k_str,
+                   src0->nb[1], c->K * sizeof(__fp16), MIN(64, c->N - n0));
+    dma_queue_push(q, dma_make_ptr(a_stage, (const uint8_t *) src1->data + b * src1->nb[2]), c->k_in_str, src1->nb[1],
+                   c->K * sizeof(float), c->M);
+}
+
+static void hvx_kmaj_worker(unsigned int nth, unsigned int ith, void * data) {
+    const struct hvx_kmaj_ctx * c   = (const struct hvx_kmaj_ctx *) data;
+    const struct htp_tensor *   dst = c->octx->dst;
+    dma_queue *                 q   = c->octx->ctx->dma[ith];
+
+    const uint32_t u_start = c->n_units * ith / nth;
+    const uint32_t u_end   = c->n_units * (ith + 1) / nth;
+    if (u_start >= u_end) {
+        return;
+    }
+
+    uint8_t *    base       = c->vtcm_work + ith * c->work_per_thread;
+    uint8_t *    w_raw[2]   = { base, base + c->w_raw_sz };
+    uint8_t *    a_stage[2] = { base + 2 * c->w_raw_sz, base + 2 * c->w_raw_sz + c->a_stage_sz };
+    uint8_t *    o_buf[2]   = { a_stage[1] + c->a_stage_sz, a_stage[1] + c->a_stage_sz + c->o_buf_sz };
+    HVX_Vector * wt         = (HVX_Vector *) (o_buf[1] + c->o_buf_sz);
+    HVX_Vector * t0         = wt + c->n_kt * 64;
+    HVX_Vector * t1         = t0 + 64;
+    uint16_t *   a16        = hvx_kmaj_a16[ith];
+    const uint32_t a_str    = c->k_str / sizeof(uint32_t);
+
+    hvx_kmaj_push_in(c, q, u_start, w_raw[0], a_stage[0]);
+
+    for (uint32_t u = u_start; u < u_end; ++u) {
+        const uint32_t i = u - u_start;
+        if (i >= 2) {
+            dma_queue_pop(q);  // output of unit i - 2
+        }
+        dma_queue_pop(q);  // weights
+        dma_queue_pop(q);  // src1 rows
+        if (u + 1 < u_end) {
+            hvx_kmaj_push_in(c, q, u + 1, w_raw[(i + 1) % 2], a_stage[(i + 1) % 2]);
+        }
+
+        const uint32_t b  = u / c->n_groups;
+        const uint32_t n0 = u % c->n_groups * 64;
+
+        for (uint32_t t = 0; t < c->n_kt; ++t) {
+            hvx_transpose_64x64_f16(w_raw[i % 2] + t * VLEN, c->k_str, wt + t * 64, t0, t1);
+        }
+
+        uint8_t * ob = o_buf[i % 2];
+        for (uint32_t m = 0; m < c->M; m += 8) {
+            const uint32_t rows = MIN(8, c->M - m);
+            for (uint32_t r = 0; r < rows; ++r) {
+                hvx_copy_f16_f32_aa((uint8_t *) a16 + r * c->k_str, a_stage[i % 2] + (m + r) * c->k_in_str, c->K);
+            }
+            if (rows == 8) {
+                hvx_kmaj_rows8(wt, (const uint32_t *) a16, a_str, c->K, ob + m * 256);
+            } else {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    hvx_kmaj_row1(wt, (const uint32_t *) a16 + r * a_str, c->K, ob + (m + r) * 256);
+                }
+            }
+        }
+
+        dma_queue_push(q, dma_make_ptr((uint8_t *) dst->data + b * dst->nb[2] + n0 * sizeof(float), ob), dst->nb[1], 256,
+                       MIN(64, c->N - n0) * sizeof(float), c->M);
+    }
+    dma_queue_pop(q);
+    if (u_end - u_start >= 2) {
+        dma_queue_pop(q);
+    }
+}
+
+// small per-batch F16 matmuls (fewer than 32 rows): no HMX, and the reduction kernel is slow for them
+static bool hvx_kmaj_fits(const struct htp_ops_context * octx) {
+    const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * src1 = octx->src[1];
+    return octx->op == HTP_OP_MUL_MAT && src0->type == HTP_TYPE_F16 && src1->type == HTP_TYPE_F32 && src0->ne[2] > 1 &&
+           src1->ne[2] == src0->ne[2] && src0->ne[3] == 1 && src1->ne[3] == 1 && src1->ne[1] < 32 &&
+           src0->ne[0] % 2 == 0 && src0->ne[0] <= HVX_KMAJ_MAX_K && src0->nb[0] == sizeof(__fp16) &&
+           src1->nb[0] == sizeof(float);
+}
+
+static int op_matmul_hvx_kmaj(struct htp_ops_context * octx) {
+    htp_matmul_tensors_preamble;
+
+    struct hvx_kmaj_ctx c = {
+        .octx     = octx,
+        .K        = ne00,
+        .N        = ne01,
+        .M        = ne11,
+        .n_kt     = (ne00 + 63) / 64,
+        .n_groups = (ne01 + 63) / 64,
+        .k_str    = hex_round_up((size_t) ne00 * sizeof(__fp16), VLEN),
+        .k_in_str = hex_round_up((size_t) ne00 * sizeof(float), 2 * VLEN),
+    };
+    c.n_units         = ne02 * c.n_groups;
+    c.w_raw_sz        = 64 * c.k_str;
+    c.a_stage_sz      = c.M * c.k_in_str;
+    c.o_buf_sz        = c.M * 256;
+    c.work_per_thread = hex_round_up(2 * (c.w_raw_sz + c.a_stage_sz + c.o_buf_sz) + (c.n_kt + 2) * 64 * VLEN, 256);
+
+    octx->src1_spad.src = NULL;
+    if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+        return HTP_STATUS_OK;
+    }
+
+    c.vtcm_work = octx->ctx->vtcm_base;
+    worker_pool_run_func(octx->ctx->worker_pool, hvx_kmaj_worker, &c, octx->n_threads);
+
+    octx->dst_dma_written = true;
+    return HTP_STATUS_OK;
+}
+
 struct hvx_f16_mm_ctx {
     struct htp_ops_context * octx;
     uint8_t * vtcm_src1;
@@ -4740,6 +4937,10 @@ static int op_matmul_hvx(struct htp_ops_context * octx) {
 
 int op_matmul(struct htp_ops_context * octx) {
     htp_matmul_tensors_preamble;
+
+    if (hvx_kmaj_fits(octx)) {
+        return op_matmul_hvx_kmaj(octx);
+    }
 
 #ifndef HTP_HAS_HMX
     return op_matmul_hvx(octx);
