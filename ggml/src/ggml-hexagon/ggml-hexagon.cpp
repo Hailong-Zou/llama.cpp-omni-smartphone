@@ -3570,7 +3570,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             ggml_tensor *       n1 = cnodes[ci + 1];
             const ggml_tensor * b  = other_src(n1, n);
             if (W->type == GGML_TYPE_F16 && X->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 &&
-                W->ne[0] % 32 == 0 && W->ne[1] % 32 == 0 && X->ne[1] >= 32 &&
+                W->ne[0] % 32 == 0 && W->ne[1] % 32 == 0 && X->ne[1] >= (ggml_is_matrix(W) && ggml_is_matrix(X) ? 16 : 32) &&
                 W->nb[0] <= W->nb[1] && X->nb[0] <= X->nb[1] &&
                 ((uintptr_t) W->data % 128 == 0) && ((uintptr_t) X->data % 128 == 0) &&
                 b && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&

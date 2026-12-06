@@ -4785,11 +4785,10 @@ int op_matmul(struct htp_ops_context * octx) {
         return op_matmul_hvx(octx);
     }
 
-    // M alignment: Use HMX when M >= 32, the last partial tile (m_total % 32 rows)
-    //  is handled by HMX itself; when M < 32  fall back to HVX.
+    // M alignment: the last partial tile (m_total % 32 rows) is handled by HMX itself. HMX from M >= 32, and for
+    // a 2D F16 matmul from M >= 16.
     const int m_total = (int) src1->ne[1];
-    const int m_hmx   = m_total & ~31;   // 0 when M < 32
-    if (m_hmx == 0) {
+    if (m_total < (wtype == HTP_TYPE_F16 && !is_batched ? 16 : 32)) {
         return op_matmul_hvx(octx);
     }
 
