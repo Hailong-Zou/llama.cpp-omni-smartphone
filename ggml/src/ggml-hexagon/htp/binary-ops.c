@@ -750,7 +750,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     bool is_transposed = (src0->nb[1] < src0_row_size || src1->nb[1] < src1_row_size || dst->nb[1] < dst_row_size);
 
     bool is_same_shape = !is_add_id && !is_scalar && !is_transposed &&
-               (src1->ne[0] == src0->ne[0] && src0->ne[0] % VLEN == 0) &&
+               (src1->ne[0] == src0->ne[0] && (src0->ne[0] * elem_size) % VLEN == 0) &&
                (src1->ne[1] == src0->ne[1] || src1->ne[1] == 1) &&
                (src1->ne[2] == src0->ne[2] || src1->ne[2] == 1) &&
                (src1->ne[3] == src0->ne[3] || src1->ne[3] == 1);
@@ -850,9 +850,17 @@ static int execute_op_binary(struct htp_ops_context * octx) {
 
     if (is_row_bcast) {
         dma_queue_pop(q);
+    } else if (is_add_id || is_scalar || is_complex || is_repeat) {
+        if (src1->flags & HTP_TENSOR_COMPUTE) {
+            hex_l2flush((void *) src1->data, src1->size);
+        }
+        if (is_add_id && octx->src[2] && (octx->src[2]->flags & HTP_TENSOR_COMPUTE)) {
+            hex_l2flush((void *) octx->src[2]->data, octx->src[2]->size);
+        }
     }
 
     worker_pool_run_func(octx->ctx->worker_pool, worker_func, &bctx, n_threads);
+    octx->dst_dma_written = true;
 
     return HTP_STATUS_OK;
 }
@@ -871,5 +879,190 @@ int op_binary(struct htp_ops_context * octx) {
     }
 
     return HTP_STATUS_NO_SUPPORT;
+}
+
+// Fused conv1d tap sum: dst = ((tap0 + tap1) + tap2) + bias  [optional: res + dst * gate]
+struct htp_conv_taps_ctx {
+    struct htp_ops_context * octx;
+    uint32_t                 nrows_per_thread;
+    uint32_t                 total_rows;
+    uint32_t                 block_max;
+    size_t                   row_bytes;
+    size_t                   row_aligned;
+    uint8_t *                bias_vtcm;
+    uint8_t *                gate_vtcm;
+    uint32_t                 gate_nrows;
+    bool                     has_gr;
+    uint8_t *                spad_base;
+    size_t                   spad_per_thread;
+};
+
+static inline size_t conv_taps_off(uint32_t ir, uint32_t ne1, uint32_t nb1, uint32_t nb2) {
+    return (size_t) (ir % ne1) * nb1 + (size_t) (ir / ne1) * nb2;
+}
+
+static void conv_taps_worker(unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_conv_taps_ctx * ct   = (const struct htp_conv_taps_ctx *) data;
+    struct htp_ops_context *         octx = ct->octx;
+    const struct htp_tensor *        t0   = octx->src[0];
+    const struct htp_tensor *        t1   = octx->src[1];
+    const struct htp_tensor *        t2   = octx->src[2];
+    const struct htp_tensor *        res  = ct->has_gr ? octx->src[5] : NULL;
+    const struct htp_tensor *        dst  = octx->dst;
+
+    const uint32_t start_row = ct->nrows_per_thread * ith;
+    const uint32_t end_row   = MIN(start_row + ct->nrows_per_thread, ct->total_rows);
+    if (start_row >= end_row) return;
+
+    const uint32_t ne1    = t0->ne[1];
+    const uint32_t nvec   = (t0->ne[0] + VLEN_FP32 - 1) / VLEN_FP32;
+    const size_t   rb     = ct->row_bytes;
+    const size_t   ra     = ct->row_aligned;
+    const bool     has_gr = ct->has_gr;
+    const uint32_t n_bufs = has_gr ? 5 : 4;
+
+    uint8_t *    th_base = ct->spad_base + ith * ct->spad_per_thread;
+    const size_t half    = ct->spad_per_thread / 2;
+    const size_t buf_sz  = half / n_bufs;
+
+    dma_queue * q       = octx->ctx->dma[ith];
+    uint32_t    ir_pref = start_row;
+
+    for (int k = 0; k < 2 && ir_pref < end_row; k++) {
+        uint32_t  blk = MIN(ct->block_max, MIN(end_row - ir_pref, ne1 - (ir_pref % ne1)));
+        uint8_t * s   = th_base + k * half;
+        uint8_t * b0  = s + 0 * buf_sz;
+        uint8_t * b1  = s + 1 * buf_sz;
+        uint8_t * b2  = s + 2 * buf_sz;
+        uint8_t * br  = has_gr ? (s + 3 * buf_sz) : NULL;
+        uint8_t * bd  = s + (n_bufs - 1) * buf_sz;
+
+        dma_queue_push(q, dma_make_ptr((uint8_t *) dst->data, bd), dst->nb[1], ra, rb, 0);
+        dma_queue_push(q, dma_make_ptr(b0, (const uint8_t *) t0->data + conv_taps_off(ir_pref, ne1, t0->nb[1], t0->nb[2])), ra, t0->nb[1], rb, blk);
+        dma_queue_push(q, dma_make_ptr(b1, (const uint8_t *) t1->data + conv_taps_off(ir_pref, ne1, t1->nb[1], t1->nb[2])), ra, t1->nb[1], rb, blk);
+        dma_queue_push(q, dma_make_ptr(b2, (const uint8_t *) t2->data + conv_taps_off(ir_pref, ne1, t2->nb[1], t2->nb[2])), ra, t2->nb[1], rb, blk);
+        if (has_gr) {
+            dma_queue_push(q, dma_make_ptr(br, (const uint8_t *) res->data + conv_taps_off(ir_pref, ne1, res->nb[1], res->nb[2])), ra, res->nb[1], rb, blk);
+        }
+        ir_pref += blk;
+    }
+
+    const HVX_Vector * restrict vb = (const HVX_Vector *) ct->bias_vtcm;
+
+    for (uint32_t ir = start_row; ir < end_row; ) {
+        const uint32_t blk = MIN(ct->block_max, MIN(end_row - ir, ne1 - (ir % ne1)));
+        uint8_t * bd = (uint8_t *) dma_queue_pop(q).src;
+        uint8_t * b0 = (uint8_t *) dma_queue_pop(q).dst;
+        uint8_t * b1 = (uint8_t *) dma_queue_pop(q).dst;
+        uint8_t * b2 = (uint8_t *) dma_queue_pop(q).dst;
+        uint8_t * br = has_gr ? (uint8_t *) dma_queue_pop(q).dst : NULL;
+
+        const uint32_t plane = ir / ne1;
+        const HVX_Vector * restrict vg = has_gr
+            ? (const HVX_Vector *) (ct->gate_vtcm + (ct->gate_nrows > 1 ? plane : 0) * ra)
+            : NULL;
+
+#if __HVX_ARCH__ < 79
+#define CT_ADD(a, b) Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b))
+#define CT_MUL(a, b) Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b))
+#else
+#define CT_ADD(a, b) Q6_Vsf_vadd_VsfVsf(a, b)
+#define CT_MUL(a, b) Q6_Vsf_vmpy_VsfVsf(a, b)
+#endif
+        for (uint32_t r = 0; r < blk; r++) {
+            const HVX_Vector * restrict v0 = (const HVX_Vector *) (b0 + r * ra);
+            const HVX_Vector * restrict v1 = (const HVX_Vector *) (b1 + r * ra);
+            const HVX_Vector * restrict v2 = (const HVX_Vector *) (b2 + r * ra);
+            HVX_Vector * restrict       vd = (HVX_Vector *) (bd + r * ra);
+            if (has_gr) {
+                const HVX_Vector * restrict vr = (const HVX_Vector *) (br + r * ra);
+                #pragma unroll(4)
+                for (uint32_t i = 0; i < nvec; i++) {
+                    HVX_Vector y = CT_ADD(CT_ADD(CT_ADD(v0[i], v1[i]), v2[i]), vb[i]);
+                    vd[i]        = CT_ADD(vr[i], CT_MUL(y, vg[i]));
+                }
+            } else {
+                #pragma unroll(4)
+                for (uint32_t i = 0; i < nvec; i++) {
+                    vd[i] = CT_ADD(CT_ADD(CT_ADD(v0[i], v1[i]), v2[i]), vb[i]);
+                }
+            }
+        }
+#undef CT_ADD
+#undef CT_MUL
+
+        dma_queue_push(q, dma_make_ptr((uint8_t *) dst->data + conv_taps_off(ir, ne1, dst->nb[1], dst->nb[2]), bd),
+                       dst->nb[1], ra, rb, blk);
+
+        if (ir_pref < end_row) {
+            const uint32_t nblk = MIN(ct->block_max, MIN(end_row - ir_pref, ne1 - (ir_pref % ne1)));
+            dma_queue_push(q, dma_make_ptr(b0, (const uint8_t *) t0->data + conv_taps_off(ir_pref, ne1, t0->nb[1], t0->nb[2])), ra, t0->nb[1], rb, nblk);
+            dma_queue_push(q, dma_make_ptr(b1, (const uint8_t *) t1->data + conv_taps_off(ir_pref, ne1, t1->nb[1], t1->nb[2])), ra, t1->nb[1], rb, nblk);
+            dma_queue_push(q, dma_make_ptr(b2, (const uint8_t *) t2->data + conv_taps_off(ir_pref, ne1, t2->nb[1], t2->nb[2])), ra, t2->nb[1], rb, nblk);
+            if (has_gr) {
+                dma_queue_push(q, dma_make_ptr(br, (const uint8_t *) res->data + conv_taps_off(ir_pref, ne1, res->nb[1], res->nb[2])), ra, res->nb[1], rb, nblk);
+            }
+            ir_pref += nblk;
+        }
+        ir += blk;
+    }
+    dma_queue_flush(q);
+}
+
+int op_conv_taps(struct htp_ops_context * octx) {
+    const struct htp_tensor * t0     = octx->src[0];
+    const struct htp_tensor * bias   = octx->src[3];
+    const struct htp_tensor * gate   = octx->src[4];
+    const struct htp_tensor * res    = octx->src[5];
+    const bool                has_gr = (gate != NULL && res != NULL);
+
+    const uint32_t total_rows = t0->ne[1] * t0->ne[2] * t0->ne[3];
+    const uint32_t n_threads  = MIN(octx->n_threads, total_rows);
+    const size_t   row_bytes  = (size_t) t0->ne[0] * sizeof(float);
+    const size_t   row_al     = hex_round_up(row_bytes, VLEN);
+    const uint32_t gate_nr    = has_gr ? gate->ne[2] : 0;
+    const size_t   static_sz  = (1 + gate_nr) * row_al;
+    const uint32_t n_bufs     = has_gr ? 5 : 4;
+    const size_t   blk_rows   = (octx->ctx->vtcm_size - static_sz) / (n_threads * 2 * n_bufs * row_al);
+
+    if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+        return HTP_STATUS_OK;
+    }
+
+    uint8_t * vtcm      = octx->ctx->vtcm_base;
+    uint8_t * bias_vtcm = vtcm;
+    uint8_t * gate_vtcm = has_gr ? (vtcm + row_al) : NULL;
+    uint8_t * spad_base = vtcm + static_sz;
+
+    dma_queue * q = octx->ctx->dma[0];
+    dma_queue_push(q, dma_make_ptr(bias_vtcm, (const void *) bias->data), row_al, 0, row_bytes, 1);
+    if (has_gr) {
+        dma_queue_push(q, dma_make_ptr(gate_vtcm, (const void *) gate->data), row_al, gate->nb[2], row_bytes, gate_nr);
+    }
+    dma_queue_pop(q);
+    if (has_gr) {
+        dma_queue_pop(q);
+    }
+
+    const uint32_t rpt = (total_rows + n_threads - 1) / n_threads;
+    const uint32_t blk = (uint32_t) MIN(blk_rows, (size_t) rpt);
+    struct htp_conv_taps_ctx ct = {
+        .octx             = octx,
+        .nrows_per_thread = rpt,
+        .total_rows       = total_rows,
+        .block_max        = blk,
+        .row_bytes        = row_bytes,
+        .row_aligned      = row_al,
+        .bias_vtcm        = bias_vtcm,
+        .gate_vtcm        = gate_vtcm,
+        .gate_nrows       = gate_nr,
+        .has_gr           = has_gr,
+        .spad_base        = spad_base,
+        .spad_per_thread  = 2 * n_bufs * blk * row_al,
+    };
+
+    worker_pool_run_func(octx->ctx->worker_pool, conv_taps_worker, &ct, n_threads);
+    octx->dst_dma_written = true;
+    return HTP_STATUS_OK;
 }
 

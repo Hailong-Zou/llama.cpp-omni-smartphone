@@ -106,6 +106,48 @@ static inline HVX_Vector hvx_vec_inverse_f32(HVX_Vector v_sf) {
     return Q6_Vsf_equals_Vqf32(r_qf);
 }
 
+static inline void hvx_vec_inverse_f32_x4(HVX_Vector v0, HVX_Vector v1, HVX_Vector v2, HVX_Vector v3,
+                                          HVX_Vector * o0, HVX_Vector * o1, HVX_Vector * o2, HVX_Vector * o3) {
+    const HVX_Vector inv_aprox_sf = Q6_V_vsplat_R(0x7EEEEBB3);
+    const HVX_Vector two_sf       = hvx_vec_splat_f32(2.0f);
+
+    HVX_Vector i0 = Q6_Vw_vsub_VwVw(inv_aprox_sf, v0);
+    HVX_Vector i1 = Q6_Vw_vsub_VwVw(inv_aprox_sf, v1);
+    HVX_Vector i2 = Q6_Vw_vsub_VwVw(inv_aprox_sf, v2);
+    HVX_Vector i3 = Q6_Vw_vsub_VwVw(inv_aprox_sf, v3);
+
+    HVX_Vector r0, r1, r2, r3, t0, t1, t2, t3;
+
+    t0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(i0, v0));
+    t1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(i1, v1));
+    t2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(i2, v2));
+    t3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(i3, v3));
+    t0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(two_sf, t0));
+    t1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(two_sf, t1));
+    t2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(two_sf, t2));
+    t3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(two_sf, t3));
+    r0 = Q6_Vqf32_vmpy_VsfVsf(i0, t0);
+    r1 = Q6_Vqf32_vmpy_VsfVsf(i1, t1);
+    r2 = Q6_Vqf32_vmpy_VsfVsf(i2, t2);
+    r3 = Q6_Vqf32_vmpy_VsfVsf(i3, t3);
+
+    for (int it = 0; it < 2; ++it) {
+        t0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r0), v0));
+        t1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r1), v1));
+        t2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r2), v2));
+        t3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r3), v3));
+        r0 = Q6_Vqf32_vmpy_Vqf32Vqf32(r0, Q6_Vqf32_vsub_VsfVsf(two_sf, t0));
+        r1 = Q6_Vqf32_vmpy_Vqf32Vqf32(r1, Q6_Vqf32_vsub_VsfVsf(two_sf, t1));
+        r2 = Q6_Vqf32_vmpy_Vqf32Vqf32(r2, Q6_Vqf32_vsub_VsfVsf(two_sf, t2));
+        r3 = Q6_Vqf32_vmpy_Vqf32Vqf32(r3, Q6_Vqf32_vsub_VsfVsf(two_sf, t3));
+    }
+
+    *o0 = Q6_Vsf_equals_Vqf32(r0);
+    *o1 = Q6_Vsf_equals_Vqf32(r1);
+    *o2 = Q6_Vsf_equals_Vqf32(r2);
+    *o3 = Q6_Vsf_equals_Vqf32(r3);
+}
+
 static inline HVX_Vector hvx_vec_inverse_f32_guard(HVX_Vector v_sf, HVX_Vector nan_inf_mask) {
     HVX_Vector out = hvx_vec_inverse_f32(v_sf);
 

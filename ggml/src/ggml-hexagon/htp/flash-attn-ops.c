@@ -725,6 +725,11 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     octx->dst_spad.data  = octx->src3_spad.data + octx->src3_spad.size; octx->dst_spad.src  = NULL;
 
     if (!(octx->flags & HTP_OPFLAGS_SKIP_COMPUTE)) {
+        for (uint32_t i = 0; i < HTP_OP_MAX_INPUTS; i++) {
+            if (octx->src[i] && (octx->src[i]->flags & HTP_TENSOR_COMPUTE)) {
+                hex_l2flush((void *) octx->src[i]->data, octx->src[i]->size);
+            }
+        }
         worker_pool_run_func(octx->ctx->worker_pool, flash_attn_ext_f16_thread, &factx, octx->n_threads);
     }
 

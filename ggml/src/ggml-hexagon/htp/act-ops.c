@@ -376,22 +376,22 @@ static void unary_gelu_f32_per_thread(unsigned int nth, unsigned int ith, void *
         float* dst_spad  = (float *) dma_queue_pop(dma_queue).src;
         float* src0_spad = (float *) dma_queue_pop(dma_queue).dst;
 
+        const uint32_t nvec = (ne0_val + VLEN_FP32 - 1) / VLEN_FP32;
         for (uint32_t ib = 0; ib < block_size; ib++) {
-            const float* src0_spad_ptr = src0_spad + ib * (src0_row_size_aligned / sizeof(float));
-            float* dst_spad_ptr        = dst_spad  + ib * (dst_row_size_aligned  / sizeof(float));
-
-            // gelu tanh implementation (same sequence as geglu without the gate)
-            uint8_t *       d = (uint8_t *) dst_spad_ptr;
-            const uint8_t * x = (const uint8_t *) src0_spad_ptr;
-            hvx_mul_f32_aaa(d, x, x, ne0_val);                        // res = x*x
-            hvx_mul_scalar_f32_aa(d, d, GELU_COEF_A, ne0_val);        // res = res * GELU_COEF_A
-            hvx_add_scalar_f32_aa(d, d, 1.0f, ne0_val);               // res = res + 1.0f
-            hvx_mul_f32_aaa(d, x, d, ne0_val);                        // res = res * x
-            hvx_mul_scalar_f32_aa(d, d, SQRT_2_OVER_PI, ne0_val);     // res = res * SQRT_2_OVER_PI
-            hvx_tanh_f32_aa(d, d, ne0_val);                           // res = tanh(res)
-            hvx_add_scalar_f32_aa(d, d, 1.0f, ne0_val);               // res = res + 1.0f
-            hvx_mul_f32_aaa(d, x, d, ne0_val);                        // res = res * x
-            hvx_mul_scalar_f32_aa(d, d, 0.5f, ne0_val);               // res = res * 0.5f
+            const HVX_Vector * restrict vx = (const HVX_Vector *) ((const uint8_t *) src0_spad + ib * src0_row_size_aligned);
+            HVX_Vector * restrict       vd = (HVX_Vector *) ((uint8_t *) dst_spad + ib * dst_row_size_aligned);
+            uint32_t i = 0;
+            for (; i + 3 < nvec; i += 4) {
+                HVX_Vector o0, o1, o2, o3;
+                hvx_vec_gelu_f32_x4(vx[i], vx[i + 1], vx[i + 2], vx[i + 3], &o0, &o1, &o2, &o3);
+                vd[i]     = o0;
+                vd[i + 1] = o1;
+                vd[i + 2] = o2;
+                vd[i + 3] = o3;
+            }
+            for (; i < nvec; i++) {
+                vd[i] = hvx_vec_gelu_f32(vx[i]);
+            }
         }
 
         dma_queue_push_vtcm_to_ddr(dma_queue,
@@ -770,6 +770,7 @@ static int execute_op_activations_f32(struct htp_ops_context * octx) {
     actx.data_dst  = (uint8_t *) dst->data;
 
     worker_pool_run_func(octx->ctx->worker_pool, act_op_func, &actx, n_threads);
+    octx->dst_dma_written = true;
     return HTP_STATUS_OK;
 }
 

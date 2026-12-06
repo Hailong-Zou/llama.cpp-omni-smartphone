@@ -670,7 +670,14 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
          rctx.ext_factor, rctx.theta_scale, rctx.attn_factor);
 
     if (!(octx->flags & HTP_OPFLAGS_SKIP_COMPUTE)) {
+        if (octx->src[1] && (octx->src[1]->flags & HTP_TENSOR_COMPUTE)) {
+            hex_l2flush((void *) octx->src[1]->data, octx->src[1]->size);
+        }
+        if (octx->src[2] && (octx->src[2]->flags & HTP_TENSOR_COMPUTE)) {
+            hex_l2flush((void *) octx->src[2]->data, octx->src[2]->size);
+        }
         worker_pool_run_func(octx->ctx->worker_pool, rope_job_f32, &rctx, n_threads);
+        octx->dst_dma_written = true;
     }
 
     return err;

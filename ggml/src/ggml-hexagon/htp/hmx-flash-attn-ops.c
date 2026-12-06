@@ -2104,7 +2104,7 @@ static int hmx_fa_short_unmasked(struct htp_ops_context * octx, float scale) {
     }
     #undef SHORT_DMA_PUSH
 
-    hmx_queue_suspend(hmx_q);
+    octx->dst_dma_written = true;
     return HTP_STATUS_OK;
 }
 
@@ -2191,6 +2191,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     const size_t g_br = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
 
     // the KV blocks end with the columns the mask attends to (Bc stays that of the whole KV length)
+    if (mask && (mask->flags & HTP_TENSOR_COMPUTE)) {
+        hex_l2flush((void *) mask->data, mask->size);
+    }
     const uint32_t n_kv         = mask && nek1 % 64 == 0 ? hmx_fa_mask_kv_len(mask, neq1, nek1) : nek1;
     const uint32_t n_kv_blocks  = (n_kv + Bc - 1) / Bc;
     const bool     use_pipeline = (n_kv_blocks >= FA_MIN_KV_BLOCKS && n_threads >= 2);
@@ -2404,6 +2407,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // Pipeline: queue thread auto-acquires HMX lock on first push; released by suspend.
     // Fallback: main thread holds the lock (original behavior).
     if (!factx.use_pipeline) {
+        hmx_queue_suspend(ctx->hmx_queue);
         HAP_compute_res_hmx_lock(ctx->vtcm_rctx);
     }
 
@@ -3006,7 +3010,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     }
 
     if (factx.use_pipeline) {
-        hmx_queue_suspend(ctx->hmx_queue);
+        hmx_queue_flush(ctx->hmx_queue);
     } else {
         HAP_compute_res_hmx_unlock(ctx->vtcm_rctx);
     }

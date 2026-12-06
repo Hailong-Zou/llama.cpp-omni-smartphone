@@ -33,6 +33,14 @@ typedef struct {
     size_t        src1_nb3;
     size_t        dst_nb2;
     size_t        dst_nb3;
+    const float  *bias;
+    const float  *gate;
+    size_t        gate_nb2;
+    const float  *res;
+    int           res_stride;
+    size_t        res_nb2;
+    size_t        res_nb3;
+    bool          apply_gelu;
 } hmx_matmul_f16_f32_batched_params_t;
 
 // HMX matrix multiplication — tile-permuted FP16 weights, FP32 activation/output

@@ -2011,6 +2011,9 @@ struct ggml_hexagon_opbatch {
 
         htp_op_desc &o = h_ops[n];
         memcpy(&o.params, &node.node->op_params, sizeof(node.node->op_params));
+        if (node.param1) {
+            o.params[1] = node.param1;
+        }
         o.opcode = node.opcode;
         o.flags  = 0;
 
@@ -3262,26 +3265,242 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     std::vector<htp_opnode> nodes;
     nodes.reserve(graph->n_nodes);
 
-    // Fusion
+    // Count uses across all graph nodes (including views/reshapes) and collect compute nodes
+    std::unordered_map<const ggml_tensor *, int> uses;
+    uses.reserve((size_t) graph->n_nodes * 2);
+    std::vector<ggml_tensor *> cnodes;
+    cnodes.reserve(graph->n_nodes);
     for (int i = 0; i < graph->n_nodes; ++i) {
-        ggml_tensor * n = graph->nodes[i];
-        if (!op_is_compute(n)) {
-            continue;
+        ggml_tensor * t = graph->nodes[i];
+        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            uses[t] += 2;
         }
+        if (t->view_src) {
+            uses[t->view_src]++;
+        }
+        for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) {
+            uses[t->src[s]]++;
+        }
+        if (op_is_compute(t)) {
+            cnodes.push_back(t);
+        }
+    }
 
-        ggml_tensor * next_node = (i + 1 < graph->n_nodes) ? graph->nodes[i + 1] : nullptr;
+    auto use_count = [&](const ggml_tensor * t) -> int {
+        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) { return 999; }
+        auto it = uses.find(t);
+        return it != uses.end() ? it->second : 0;
+    };
+    auto single_use = [&](const ggml_tensor * t) -> bool {
+        return use_count(t) == 1;
+    };
+    auto other_src = [](const ggml_tensor * op, const ggml_tensor * known) -> const ggml_tensor * {
+        return (op->src[0] == known) ? op->src[1] : ((op->src[1] == known) ? op->src[0] : nullptr);
+    };
+    auto base_tensor = [](const ggml_tensor * t) -> const ggml_tensor * {
+        while (t->view_src) { t = t->view_src; }
+        return t;
+    };
+    auto disjoint_buf = [&](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+        const ggml_tensor * ba = base_tensor(a);
+        const ggml_tensor * bb = base_tensor(b);
+        if (ba->buffer != bb->buffer) { return true; }
+        const uintptr_t pa = (uintptr_t) ba->data;
+        const uintptr_t pb = (uintptr_t) bb->data;
+        return (pa + ggml_nbytes(ba) <= pb) || (pb + ggml_nbytes(bb) <= pa);
+    };
+    auto is_chan_bcast = [](const ggml_tensor * v, const ggml_tensor * ref) -> bool {
+        return v != nullptr && v->type == GGML_TYPE_F32 && v->nb[0] == sizeof(float) &&
+               v->ne[0] == ref->ne[0] && v->ne[1] == 1 &&
+               (v->ne[2] == 1 || v->ne[2] == ref->ne[2]) && v->ne[3] == 1;
+    };
+
+    const int nc = (int) cnodes.size();
+    for (int ci = 0; ci < nc; ++ci) {
+        ggml_tensor * n = cnodes[ci];
 
         htp_opnode node = {
             /*.node =*/ n,
             /*.fused =*/ {},
-            /*.opcode =*/ HTP_OP_INVALID
+            /*.opcode =*/ HTP_OP_INVALID,
+            /*.param1 =*/ 0
         };
 
-        if (n->op == GGML_OP_RMS_NORM && next_node) {
-            if (next_node->op == GGML_OP_MUL && op_is_compute(next_node) && ggml_can_fuse(graph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
-                node.add_fused(next_node);
+        // 1. RMS_NORM + MUL
+        if (n->op == GGML_OP_RMS_NORM && single_use(n) && ci + 1 < nc) {
+            ggml_tensor * n1 = cnodes[ci + 1];
+            const ggml_tensor * w = (n1->op == GGML_OP_MUL) ? other_src(n1, n) : nullptr;
+            if (w && w->type == GGML_TYPE_F32 && n1->type == GGML_TYPE_F32 && ggml_are_same_shape(n, n1) &&
+                w->ne[0] == n->ne[0] && ggml_is_contiguous(w)) {
+                node.add_fused(n1);
                 node.opcode = HTP_OP_RMS_NORM_MUL;
-                i++; // skip the fused MUL node
+                ci += 1;
+            }
+        }
+        // 2a. NORM + modulate: y = norm(x); (y + y * scale) + shift  (exact bit-identical order)
+        else if (n->op == GGML_OP_NORM && use_count(n) == 2 && ci + 3 < nc && cnodes[ci + 1]->op == GGML_OP_MUL &&
+                 cnodes[ci + 2]->op == GGML_OP_ADD && cnodes[ci + 3]->op == GGML_OP_ADD) {
+            ggml_tensor *       n1 = cnodes[ci + 1];
+            ggml_tensor *       n2 = cnodes[ci + 2];
+            ggml_tensor *       n3 = cnodes[ci + 3];
+            const ggml_tensor * w  = other_src(n1, n);
+            const ggml_tensor * b  = other_src(n3, n2);
+            if (is_chan_bcast(w, n) && ggml_are_same_shape(n, n1) && single_use(n1) && other_src(n2, n1) == n &&
+                single_use(n2) && is_chan_bcast(b, n) && ggml_are_same_shape(n, n3) &&
+                (disjoint_buf(n3, n->src[0]) ||
+                 (n3->data == n->src[0]->data && ggml_is_contiguous(n->src[0]) && ggml_is_contiguous(n3))) &&
+                disjoint_buf(n3, w) && disjoint_buf(n3, b)) {
+                node.add_fused(n1);
+                node.add_fused(n2);
+                node.add_fused(n3);
+                node.opcode = HTP_OP_NORM_AFFINE;
+                node.param1 = 1;
+                ci += 3;
+            }
+        }
+        // 2b. NORM + MUL(w) + ADD(b) [+ CPY(to F16), rows of 64]
+        else if (n->op == GGML_OP_NORM && single_use(n) && ci + 2 < nc && cnodes[ci + 1]->op == GGML_OP_MUL &&
+                 cnodes[ci + 2]->op == GGML_OP_ADD) {
+            ggml_tensor *       n1 = cnodes[ci + 1];
+            ggml_tensor *       n2 = cnodes[ci + 2];
+            const ggml_tensor * w  = other_src(n1, n);
+            const ggml_tensor * b  = other_src(n2, n1);
+            if (is_chan_bcast(w, n) && ggml_are_same_shape(n, n1) && single_use(n1) && is_chan_bcast(b, n) &&
+                ggml_are_same_shape(n, n2)) {
+                ggml_tensor * dst_cand = n2;
+                int           skip     = 2;
+                if (n->ne[0] == 64 && w->ne[2] == 1 && b->ne[2] == 1 && single_use(n2) && ci + 3 < nc &&
+                    cnodes[ci + 3]->op == GGML_OP_CPY) {
+                    ggml_tensor * n3 = cnodes[ci + 3];
+                    if (n3->src[0] == n2 && n3->type == GGML_TYPE_F16 && n3->nb[0] == sizeof(ggml_fp16_t) &&
+                        ggml_are_same_shape(n2, n3)) {
+                        dst_cand = n3;
+                        skip     = 3;
+                    }
+                }
+                if ((disjoint_buf(dst_cand, n->src[0]) ||
+                     (dst_cand->data == n->src[0]->data && ggml_is_contiguous(n->src[0]) && ggml_is_contiguous(dst_cand))) &&
+                    disjoint_buf(dst_cand, w) && disjoint_buf(dst_cand, b)) {
+                    for (int k = 1; k <= skip; ++k) {
+                        node.add_fused(cnodes[ci + k]);
+                    }
+                    node.opcode = HTP_OP_NORM_AFFINE;
+                    ci += skip;
+                }
+            }
+        }
+        // 3. MISH: SOFTPLUS(x) -> TANH -> MUL(x, .)
+        else if (n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SOFTPLUS &&
+                 n->src[0]->type == GGML_TYPE_F32 && single_use(n) && ci + 2 < nc) {
+            ggml_tensor * n1 = cnodes[ci + 1];
+            ggml_tensor * n2 = cnodes[ci + 2];
+            if (n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_TANH &&
+                n1->src[0] == n && single_use(n1) &&
+                n2->op == GGML_OP_MUL && other_src(n2, n1) == n->src[0] &&
+                n2->type == GGML_TYPE_F32 && ggml_are_same_shape(n->src[0], n2) && ggml_is_contiguous(n2)) {
+                node.add_fused(n1);
+                node.add_fused(n2);
+                node.opcode = HTP_OP_UNARY_MISH;
+                ci += 2;
+            }
+        }
+        // 4. F16 HMX MUL_MAT + ADD(bias) [+ GELU | + MUL(gate) + ADD(res)]
+        else if (opt_use_hmx && n->op == GGML_OP_MUL_MAT && single_use(n) && ci + 1 < nc &&
+                 cnodes[ci + 1]->op == GGML_OP_ADD) {
+            const ggml_tensor * W  = n->src[0];
+            const ggml_tensor * X  = n->src[1];
+            ggml_tensor *       n1 = cnodes[ci + 1];
+            const ggml_tensor * b  = other_src(n1, n);
+            if (W->type == GGML_TYPE_F16 && X->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 &&
+                W->ne[0] % 32 == 0 && W->ne[1] % 32 == 0 && X->ne[1] >= 32 &&
+                W->nb[0] <= W->nb[1] && X->nb[0] <= X->nb[1] &&
+                ((uintptr_t) W->data % 128 == 0) && ((uintptr_t) X->data % 128 == 0) &&
+                b && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
+                b->ne[0] == n->ne[0] && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
+                n1->type == GGML_TYPE_F32 && ggml_are_same_shape(n, n1) && ggml_is_contiguous(n1)) {
+                bool fused = false;
+                if (single_use(n1) && ci + 3 < nc &&
+                    cnodes[ci + 2]->op == GGML_OP_MUL && cnodes[ci + 3]->op == GGML_OP_ADD) {
+                    ggml_tensor *       n2   = cnodes[ci + 2];
+                    ggml_tensor *       n3   = cnodes[ci + 3];
+                    const ggml_tensor * gate = other_src(n2, n1);
+                    const ggml_tensor * res  = single_use(n2) ? other_src(n3, n2) : nullptr;
+                    if (is_chan_bcast(gate, n) && n2->type == GGML_TYPE_F32 && ggml_are_same_shape(n, n2) &&
+                        res && res->type == GGML_TYPE_F32 && res->nb[0] == sizeof(float) && ggml_are_same_shape(n, res) &&
+                        n3->type == GGML_TYPE_F32 && ggml_are_same_shape(n, n3) && ggml_is_contiguous(n3) &&
+                        ((uintptr_t) n3->data % 128 == 0) &&
+                        (X->ne[1] <= 64 || (disjoint_buf(n3, X) && disjoint_buf(n3, res))) && disjoint_buf(n3, W)) {
+                        node.add_fused(n1);
+                        node.add_fused(n2);
+                        node.add_fused(n3);
+                        node.opcode = HTP_OP_MUL_MAT_BIAS_GATE_ADD;
+                        ci += 3;
+                        fused = true;
+                    }
+                }
+                if (!fused && single_use(n1) && ci + 2 < nc &&
+                    cnodes[ci + 2]->op == GGML_OP_UNARY && ggml_get_unary_op(cnodes[ci + 2]) == GGML_UNARY_OP_GELU) {
+                    ggml_tensor * n2 = cnodes[ci + 2];
+                    if (n2->src[0] == n1 && n2->type == GGML_TYPE_F32 && ggml_are_same_shape(n, n2) &&
+                        ggml_is_contiguous(n2) && ((uintptr_t) n2->data % 128 == 0) &&
+                        (X->ne[1] <= 64 || disjoint_buf(n2, X)) && disjoint_buf(n2, W)) {
+                        node.add_fused(n1);
+                        node.add_fused(n2);
+                        node.opcode = HTP_OP_MUL_MAT_BIAS_GELU;
+                        ci += 2;
+                        fused = true;
+                    }
+                }
+                if (!fused && ((uintptr_t) n1->data % 128 == 0) &&
+                    (X->ne[1] <= 64 || disjoint_buf(n1, X)) && disjoint_buf(n1, W)) {
+                    node.add_fused(n1);
+                    node.opcode = HTP_OP_MUL_MAT_BIAS;
+                    ci += 1;
+                }
+            }
+        }
+        // 5. CONV_TAPS: ADD(t0, t1) -> ADD(t2) -> ADD(bias) [+ MUL(gate) + ADD(res)]
+        else if (n->op == GGML_OP_ADD && single_use(n) && ci + 2 < nc &&
+                 cnodes[ci + 1]->op == GGML_OP_ADD && cnodes[ci + 2]->op == GGML_OP_ADD) {
+            const ggml_tensor * t0 = n->src[0];
+            const ggml_tensor * t1 = n->src[1];
+            ggml_tensor *       n1 = cnodes[ci + 1];
+            ggml_tensor *       n2 = cnodes[ci + 2];
+            const ggml_tensor * t2 = single_use(n1) ? other_src(n1, n) : nullptr;
+            const ggml_tensor * b  = t2 ? other_src(n2, n1) : nullptr;
+            if (t0->type == GGML_TYPE_F32 && t1->type == GGML_TYPE_F32 && t2 && t2->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(t0, t1) && ggml_are_same_shape(t0, t2) &&
+                t0->ne[3] == 1 && t0->nb[0] == sizeof(float) && t1->nb[0] == sizeof(float) && t2->nb[0] == sizeof(float) &&
+                (t0->ne[0] * sizeof(float)) % 128 == 0 &&
+                b && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
+                b->ne[0] == t0->ne[0] && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
+                n2->type == GGML_TYPE_F32 && ggml_are_same_shape(t0, n2) && ggml_is_contiguous(n2)) {
+                bool fused_gr = false;
+                if (single_use(n2) && ci + 4 < nc &&
+                    cnodes[ci + 3]->op == GGML_OP_MUL && cnodes[ci + 4]->op == GGML_OP_ADD) {
+                    ggml_tensor *       n3   = cnodes[ci + 3];
+                    ggml_tensor *       n4   = cnodes[ci + 4];
+                    const ggml_tensor * gate = other_src(n3, n2);
+                    const ggml_tensor * res  = single_use(n3) ? other_src(n4, n3) : nullptr;
+                    if (is_chan_bcast(gate, t0) && n3->type == GGML_TYPE_F32 && ggml_are_same_shape(t0, n3) &&
+                        res && res->type == GGML_TYPE_F32 && res->nb[0] == sizeof(float) && ggml_are_same_shape(t0, res) &&
+                        n4->type == GGML_TYPE_F32 && ggml_are_same_shape(t0, n4) && ggml_is_contiguous(n4) &&
+                        disjoint_buf(n4, t0) && disjoint_buf(n4, t1) && disjoint_buf(n4, t2)) {
+                        node.add_fused(n1);
+                        node.add_fused(n2);
+                        node.add_fused(n3);
+                        node.add_fused(n4);
+                        node.opcode = HTP_OP_CONV_TAPS;
+                        ci += 4;
+                        fused_gr = true;
+                    }
+                }
+                if (!fused_gr && disjoint_buf(n2, t0) && disjoint_buf(n2, t1) && disjoint_buf(n2, t2)) {
+                    node.add_fused(n1);
+                    node.add_fused(n2);
+                    node.opcode = HTP_OP_CONV_TAPS;
+                    ci += 2;
+                }
             }
         }
 

@@ -302,6 +302,9 @@ static void vtcm_acquire(struct htp_context * ctx) {
 
 static void vtcm_release(struct htp_context * ctx) {
     if (ctx->vtcm_valid) {
+        if (ctx->hmx_queue) {
+            hmx_queue_suspend(ctx->hmx_queue);
+        }
         ctx->vtcm_valid         = false;
         ctx->vtcm_needs_release = false;
         HAP_compute_res_release_cached(ctx->vtcm_rctx);
@@ -553,7 +556,13 @@ static inline void profile_stop(uint32_t mode, struct profile_data * d) {
 static int execute_op(struct htp_ops_context * octx) {
     switch (octx->op) {
         case HTP_OP_MUL_MAT:
+        case HTP_OP_MUL_MAT_BIAS:
+        case HTP_OP_MUL_MAT_BIAS_GELU:
+        case HTP_OP_MUL_MAT_BIAS_GATE_ADD:
             return op_matmul(octx);
+
+        case HTP_OP_CONV_TAPS:
+            return op_conv_taps(octx);
 
         case HTP_OP_MUL_MAT_ID:
             return op_matmul_id(octx);
@@ -566,6 +575,7 @@ static int execute_op(struct htp_ops_context * octx) {
             return op_binary(octx);
 
         case HTP_OP_NORM:
+        case HTP_OP_NORM_AFFINE:
         case HTP_OP_RMS_NORM:
         case HTP_OP_RMS_NORM_MUL:
         case HTP_OP_SCALE:
@@ -576,6 +586,7 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_UNARY_NEG:
         case HTP_OP_UNARY_EXP:
         case HTP_OP_UNARY_TANH:
+        case HTP_OP_UNARY_MISH:
         case HTP_OP_L2_NORM:
             return op_unary(octx);
 
@@ -766,10 +777,55 @@ static void prep_tensors(struct htp_context *ctx, struct htp_buf_desc *bufs, str
     }
 }
 
+static inline bool op_handles_input_l2(enum htp_op_code op) {
+    switch (op) {
+        case HTP_OP_MUL_MAT:
+        case HTP_OP_MUL_MAT_BIAS:
+        case HTP_OP_MUL_MAT_BIAS_GELU:
+        case HTP_OP_MUL_MAT_BIAS_GATE_ADD:
+        case HTP_OP_CONV_TAPS:
+        case HTP_OP_MUL:
+        case HTP_OP_ADD:
+        case HTP_OP_SUB:
+        case HTP_OP_DIV:
+        case HTP_OP_ADD_ID:
+        case HTP_OP_NORM:
+        case HTP_OP_NORM_AFFINE:
+        case HTP_OP_RMS_NORM:
+        case HTP_OP_RMS_NORM_MUL:
+        case HTP_OP_SCALE:
+        case HTP_OP_SQR:
+        case HTP_OP_SQRT:
+        case HTP_OP_UNARY_SOFTPLUS:
+        case HTP_OP_UNARY_SIGMOID:
+        case HTP_OP_UNARY_NEG:
+        case HTP_OP_UNARY_EXP:
+        case HTP_OP_UNARY_TANH:
+        case HTP_OP_UNARY_MISH:
+        case HTP_OP_L2_NORM:
+        case HTP_OP_TRI:
+        case HTP_OP_UNARY_SILU:
+        case HTP_OP_UNARY_GELU:
+        case HTP_OP_GLU_SWIGLU:
+        case HTP_OP_GLU_SWIGLU_OAI:
+        case HTP_OP_GLU_GEGLU:
+        case HTP_OP_ROPE:
+        case HTP_OP_FLASH_ATTN_EXT:
+        case HTP_OP_CPY:
+        case HTP_OP_CONCAT:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, uint32_t idx, struct htp_op_desc * op) {
     memcpy(octx->op_params, op->params, sizeof(octx->op_params));
-    octx->flags = op->flags;
-    octx->op    = op->opcode;
+    octx->flags           = op->flags;
+    octx->op              = op->opcode;
+    octx->dst_dma_written = false;
+
+    const bool handles_in = op_handles_input_l2(octx->op);
 
     FARF(HIGH, "proc-op #%u: opcode %u flags 0x%x", idx, octx->op, octx->flags);
 
@@ -780,8 +836,8 @@ static void proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, 
         octx->src[i] = src;
         if (!src) continue;
 
-        if (!(src->flags & HTP_TENSOR_FLUSHED) && (src->flags & HTP_TENSOR_COMPUTE)) {
-            // flush compute buffers on input
+        if (!handles_in && (src->flags & HTP_TENSOR_COMPUTE)) {
+            // Invalidate any stale clean lines before L2 reads
             hex_l2flush((void *) src->data, src->size);
         }
 
@@ -794,14 +850,22 @@ static void proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, 
 
     octx->dst = dst;
 
+    if (!handles_in) {
+        if ((dst->data & (HEX_L2_LINE_SIZE - 1)) || (dst->size & (HEX_L2_LINE_SIZE - 1))) {
+            Q6_dccleaninva_A((void *) dst->data);
+            Q6_dccleaninva_A((void *) (dst->data + dst->size - 1));
+        }
+    }
+
     FARF(HIGH, "prep-dst #%u: data %p size %u : %u:%u:%u:%u", op->dst, (void*) dst->data, dst->size,
         dst->ne[0], dst->ne[1], dst->ne[3], dst->ne[3]);
 
     (void) execute_op(octx);
 
-    // flush buffers on output
-    hex_l2flush((void *) dst->data, dst->size);
-    dst->flags |= HTP_TENSOR_FLUSHED;
+    if (!octx->dst_dma_written) {
+        // Flush L2-written output to DDR and invalidate its L2 lines
+        hex_l2flush((void *) dst->data, dst->size);
+    }
 
     FARF(HIGH, "post-dst #%u: data %p size %u : %u:%u:%u:%u", op->dst, (void*) dst->data, dst->size,
         dst->ne[0], dst->ne[1], dst->ne[3], dst->ne[3]);

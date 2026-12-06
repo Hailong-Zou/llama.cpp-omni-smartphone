@@ -17,6 +17,8 @@ struct htp_opnode {
 
     htp_op_code opcode = HTP_OP_INVALID;
 
+    int32_t param1 = 0;
+
     ggml_op op() const {
         return node->op;
     }

@@ -167,10 +167,10 @@ static inline void concat_copy(uint8_t * restrict dst, const uint8_t * restrict 
 
 // src0, src1 and dst contiguous: a concat along any dim is a 2D copy. dst is `outer` rows (the dims above dim), each
 // a src0 row (row0 bytes) followed by a src1 row (row1 bytes). Each thread copies an equal byte range of dst, so both
-// many short rows and a few long rows spread over all threads.
+// many short rows and a few long rows spread over all threads, by DMA through two VTCM buffers.
 static void concat_contig(unsigned int nth, unsigned int ith, void * data) {
     struct htp_concat_context * cctx = (struct htp_concat_context *) data;
-    struct htp_ops_context * octx = cctx->octx;
+    struct htp_ops_context *    octx = cctx->octx;
 
     const uint8_t * s0 = (const uint8_t *) octx->src[0]->data;
     const uint8_t * s1 = (const uint8_t *) octx->src[1]->data;
@@ -184,25 +184,54 @@ static void concat_contig(unsigned int nth, unsigned int ith, void * data) {
 
     uint32_t       pos = MIN(ith * chunk, total);
     const uint32_t end = MIN(pos + chunk, total);
-    uint32_t       r   = pos / row;
-    uint32_t       o   = pos - r * row;
+    if (pos >= end) return;
 
-    while (pos < end) {
-        uint32_t n;
-        if (o < row0) {
-            n = MIN(row0 - o, end - pos);
-            concat_copy(d + pos, s0 + r * row0 + o, n);
-        } else {
-            n = MIN(row - o, end - pos);
-            concat_copy(d + pos, s1 + r * row1 + (o - row0), n);
+    dma_queue *    q      = octx->ctx->dma[ith];
+    uint8_t *      base   = octx->src0_spad.data + ith * octx->src0_spad.size_per_thread;
+    const uint32_t max_sz = (uint32_t) (octx->src0_spad.size_per_thread / 2);
+
+    uint32_t r = pos / row;
+    uint32_t o = pos - r * row;
+
+    uint32_t        cur_pos = pos;
+    uint32_t        cur_n   = 0;
+    const uint8_t * cur_src = NULL;
+
+    #define NEXT_SEG(p_, n_, sp_) do { \
+        if (o < row0) { \
+            (n_)  = MIN(MIN(row0 - o, end - pos), max_sz); \
+            (sp_) = s0 + r * row0 + o; \
+        } else { \
+            (n_)  = MIN(MIN(row - o, end - pos), max_sz); \
+            (sp_) = s1 + r * row1 + (o - row0); \
+        } \
+        (p_) = pos; \
+        pos += (n_); \
+        o   += (n_); \
+        if (o == row) { o = 0; r++; } \
+    } while (0)
+
+    NEXT_SEG(cur_pos, cur_n, cur_src);
+    int slot = 0;
+    dma_queue_push(q, dma_make_ptr(base, cur_src), cur_n, cur_n, cur_n, 1);
+
+    bool prev_store = false;
+    for (;;) {
+        if (prev_store) {
+            dma_queue_pop(q);
         }
-        pos += n;
-        o   += n;
-        if (o == row) {
-            o = 0;
-            r++;
-        }
+        dma_queue_pop(q);
+        dma_queue_push(q, dma_make_ptr(d + cur_pos, base + slot * max_sz), cur_n, cur_n, cur_n, 1);
+        prev_store = true;
+        slot ^= 1;
+        if (pos >= end) break;
+        NEXT_SEG(cur_pos, cur_n, cur_src);
+        dma_queue_push(q, dma_make_ptr(base + slot * max_sz, cur_src), cur_n, cur_n, cur_n, 1);
     }
+    if (prev_store) {
+        dma_queue_pop(q);
+    }
+    #undef NEXT_SEG
 }
 
 // dim 0 of src0, src1 and dst contiguous (nb[0] == type size), the other dims strided. Each thread copies a range of
@@ -348,6 +377,7 @@ int op_concat(struct htp_ops_context * octx) {
     cctx.div_ne2 = init_fastdiv_values(dst->ne[2]);
 
     void (*worker_func)(unsigned int, unsigned int, void *) = concat_generic;
+    bool uses_dma = false;
 
     if (dim == 0 && is_2d && is_src1_transposed && !is_src0_transposed) {
         n_threads = MIN(dst->ne[1], n_threads);
@@ -382,6 +412,7 @@ int op_concat(struct htp_ops_context * octx) {
         } else {
             worker_func = concat_2d_f16_transposed;
         }
+        uses_dma = true;
     } else if (is_contig) {
         cctx.outer = 1;
         cctx.row0  = type_size;
@@ -394,12 +425,33 @@ int op_concat(struct htp_ops_context * octx) {
                 cctx.outer *= dst->ne[i];
             }
         }
+        const size_t slot_sz = MIN((size_t) 65536, hex_align_down(octx->ctx->vtcm_size / (2 * n_threads), VLEN));
+        octx->src0_spad.size_per_thread = 2 * slot_sz;
+        octx->src0_spad.size            = n_threads * octx->src0_spad.size_per_thread;
+        octx->src0_spad.data            = octx->ctx->vtcm_base;
         worker_func = concat_contig;
+        uses_dma    = true;
     } else if (is_rows) {
         cctx.nrows_per_thread = hmx_ceil_div(dst->ne[1] * dst->ne[2] * dst->ne[3], n_threads);
         worker_func = concat_rows;
     }
 
+    if (!uses_dma) {
+        if (src0->flags & HTP_TENSOR_COMPUTE) {
+            hex_l2flush((void *) src0->data, src0->size);
+        }
+        if (src1->flags & HTP_TENSOR_COMPUTE) {
+            hex_l2flush((void *) src1->data, src1->size);
+        }
+        if ((dst->data & (HEX_L2_LINE_SIZE - 1)) || (dst->size & (HEX_L2_LINE_SIZE - 1))) {
+            Q6_dccleaninva_A((void *) dst->data);
+            Q6_dccleaninva_A((void *) (dst->data + dst->size - 1));
+        }
+    }
+
     worker_pool_run_func(octx->ctx->worker_pool, worker_func, &cctx, n_threads);
+    if (uses_dma) {
+        octx->dst_dma_written = true;
+    }
     return HTP_STATUS_OK;
 }

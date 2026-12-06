@@ -54,6 +54,7 @@ struct htp_ops_context {
 
     uint32_t n_threads;
     uint32_t flags;
+    bool     dst_dma_written;
 };
 
 // Main context for htp DSP backend
@@ -93,6 +94,7 @@ struct htp_context {
 int op_matmul(struct htp_ops_context * octx);
 int op_matmul_id(struct htp_ops_context * octx);
 int op_binary(struct htp_ops_context * octx);
+int op_conv_taps(struct htp_ops_context * octx);
 int op_unary(struct htp_ops_context * octx);
 int op_sum_rows(struct htp_ops_context * octx);
 int op_activations(struct htp_ops_context * octx);

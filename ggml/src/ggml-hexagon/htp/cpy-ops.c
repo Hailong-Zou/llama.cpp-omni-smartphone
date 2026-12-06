@@ -12,7 +12,7 @@
 #include "ggml-common.h"
 #include "htp-ctx.h"
 #include "htp-ops.h"
-#include "htp-ops.h"
+#include "hex-dma.h"
 #include "hvx-utils.h"
 
 struct htp_copy_context {
@@ -28,6 +28,14 @@ struct htp_copy_context {
     uint32_t          dst_blocks_per_row;
 
     uint32_t          src0_nrows_per_thread;
+    uint32_t          total_rows;
+    uint32_t          block_rows;
+    size_t            src_row_bytes;
+    size_t            dst_row_bytes;
+    size_t            src_spad_row;
+    size_t            dst_spad_row;
+    bool              src_contig;
+    bool              dst_contig;
 };
 
 #define cpy_preamble                              \
@@ -280,10 +288,131 @@ static void cpy_thread_f32_f16_sameshape(unsigned int nth, unsigned int ith, voi
     }
 }
 
-int op_cpy(struct htp_ops_context * octx) {
+static inline size_t cpy_row_off(uint32_t ir, uint32_t ne1, uint32_t ne2,
+                                 uint32_t nb1, uint32_t nb2, uint32_t nb3) {
+    const uint32_t i1  = ir % ne1;
+    const uint32_t rem = ir / ne1;
+    const uint32_t i2  = rem % ne2;
+    const uint32_t i3  = rem / ne2;
+    return (size_t) i1 * nb1 + (size_t) i2 * nb2 + (size_t) i3 * nb3;
+}
+
+static inline uint32_t cpy_blk_rows(uint32_t ir, uint32_t end_row, uint32_t max_blk,
+                                    bool src_contig, bool dst_contig, uint32_t ne1) {
+    uint32_t lim = end_row - ir;
+    if (lim > max_blk) lim = max_blk;
+    if (!src_contig || !dst_contig) {
+        const uint32_t slice_rem = ne1 - (ir % ne1);
+        if (lim > slice_rem) lim = slice_rem;
+    }
+    return lim;
+}
+
+static void cpy_thread_dma_sametype(unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_copy_context * ct   = (const struct htp_copy_context *) data;
+    struct htp_ops_context *        octx = ct->octx;
     cpy_preamble;
 
-    const uint32_t n_threads = MIN(nr, octx->n_threads);
+    const uint32_t start_row = ct->src0_nrows_per_thread * ith;
+    const uint32_t end_row   = (start_row + ct->src0_nrows_per_thread) < ct->total_rows
+                                   ? (start_row + ct->src0_nrows_per_thread) : ct->total_rows;
+    if (start_row >= end_row) return;
+
+    dma_queue *  q    = octx->ctx->dma[ith];
+    uint8_t *    base = octx->src0_spad.data + ith * octx->src0_spad.size_per_thread;
+    const size_t half = octx->src0_spad.size_per_thread / 2;
+
+    uint32_t ir   = start_row;
+    uint32_t blk  = cpy_blk_rows(ir, end_row, ct->block_rows, ct->src_contig, ct->dst_contig, ne01);
+    int      slot = 0;
+
+    dma_queue_push(q, dma_make_ptr(base, (const uint8_t *) src0->data + cpy_row_off(ir, ne01, ne02, nb01, nb02, nb03)),
+                   ct->src_spad_row, nb01, ct->src_row_bytes, blk);
+
+    bool prev_store = false;
+    while (ir < end_row) {
+        if (prev_store) {
+            dma_queue_pop(q);
+        }
+        dma_queue_pop(q);
+
+        uint8_t * buf = base + slot * half;
+        dma_queue_push(q, dma_make_ptr((uint8_t *) dst->data + cpy_row_off(ir, ne1, ne2, nb1, nb2, nb3), buf),
+                       nb1, ct->src_spad_row, ct->dst_row_bytes, blk);
+        prev_store = true;
+
+        ir += blk;
+        slot ^= 1;
+        if (ir < end_row) {
+            blk = cpy_blk_rows(ir, end_row, ct->block_rows, ct->src_contig, ct->dst_contig, ne01);
+            dma_queue_push(q, dma_make_ptr(base + slot * half,
+                                           (const uint8_t *) src0->data + cpy_row_off(ir, ne01, ne02, nb01, nb02, nb03)),
+                           ct->src_spad_row, nb01, ct->src_row_bytes, blk);
+        }
+    }
+    if (prev_store) {
+        dma_queue_pop(q);
+    }
+}
+
+static void cpy_thread_dma_convert(unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_copy_context * ct   = (const struct htp_copy_context *) data;
+    struct htp_ops_context *        octx = ct->octx;
+    cpy_preamble;
+
+    const uint32_t start_row = ct->src0_nrows_per_thread * ith;
+    const uint32_t end_row   = (start_row + ct->src0_nrows_per_thread) < ct->total_rows
+                                   ? (start_row + ct->src0_nrows_per_thread) : ct->total_rows;
+    if (start_row >= end_row) return;
+
+    const bool to_f16 = (dst->type == HTP_TYPE_F16);
+
+    dma_queue *  q      = octx->ctx->dma[ith];
+    uint8_t *    s_base = octx->src0_spad.data + ith * octx->src0_spad.size_per_thread;
+    uint8_t *    d_base = octx->dst_spad.data  + ith * octx->dst_spad.size_per_thread;
+    const size_t s_half = octx->src0_spad.size_per_thread / 2;
+    const size_t d_half = octx->dst_spad.size_per_thread  / 2;
+
+    uint32_t ir_pref = start_row;
+    for (int k = 0; k < 2 && ir_pref < end_row; k++) {
+        const uint32_t blk = cpy_blk_rows(ir_pref, end_row, ct->block_rows, ct->src_contig, ct->dst_contig, ne01);
+        dma_queue_push(q, dma_make_ptr((uint8_t *) dst->data, d_base + k * d_half),
+                       nb1, ct->dst_spad_row, ct->dst_row_bytes, 0);
+        dma_queue_push(q, dma_make_ptr(s_base + k * s_half,
+                                       (const uint8_t *) src0->data + cpy_row_off(ir_pref, ne01, ne02, nb01, nb02, nb03)),
+                       ct->src_spad_row, nb01, ct->src_row_bytes, blk);
+        ir_pref += blk;
+    }
+
+    for (uint32_t ir = start_row; ir < end_row; ) {
+        const uint32_t blk = cpy_blk_rows(ir, end_row, ct->block_rows, ct->src_contig, ct->dst_contig, ne01);
+        uint8_t * d_buf = (uint8_t *) dma_queue_pop(q).src;
+        uint8_t * s_buf = (uint8_t *) dma_queue_pop(q).dst;
+
+        for (uint32_t r = 0; r < blk; r++) {
+            if (to_f16) {
+                hvx_copy_f16_f32_aa(d_buf + r * ct->dst_spad_row, s_buf + r * ct->src_spad_row, ne00);
+            } else {
+                hvx_copy_f32_f16_aa(d_buf + r * ct->dst_spad_row, s_buf + r * ct->src_spad_row, ne00);
+            }
+        }
+
+        dma_queue_push(q, dma_make_ptr((uint8_t *) dst->data + cpy_row_off(ir, ne1, ne2, nb1, nb2, nb3), d_buf),
+                       nb1, ct->dst_spad_row, ct->dst_row_bytes, blk);
+
+        if (ir_pref < end_row) {
+            const uint32_t nblk = cpy_blk_rows(ir_pref, end_row, ct->block_rows, ct->src_contig, ct->dst_contig, ne01);
+            dma_queue_push(q, dma_make_ptr(s_buf, (const uint8_t *) src0->data + cpy_row_off(ir_pref, ne01, ne02, nb01, nb02, nb03)),
+                           ct->src_spad_row, nb01, ct->src_row_bytes, nblk);
+            ir_pref += nblk;
+        }
+        ir += blk;
+    }
+    dma_queue_flush(q);
+}
+
+int op_cpy(struct htp_ops_context * octx) {
+    cpy_preamble;
 
     struct htp_copy_context ct;
     ct.octx = octx;
@@ -312,6 +441,50 @@ int op_cpy(struct htp_ops_context * octx) {
     const bool transposed01 = (ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3) &&
                               nb01 == ct.src0_type_size && nb00 > nb01 && nb0 == ct.dst_type_size;
 
+    if (sameshape && nb00 == ct.src0_type_size && nb0 == ct.dst_type_size) {
+        const uint32_t total_rows = ne01 * ne02 * ne03;
+        const uint32_t dma_nth    = total_rows < octx->n_threads ? total_rows : octx->n_threads;
+        const size_t   src_rb     = (size_t) ne00 * ct.src0_type_size;
+        const size_t   dst_rb     = (size_t) ne0  * ct.dst_type_size;
+        const size_t   src_al     = hex_round_up(src_rb, sametype ? VLEN : 2 * VLEN);
+        const size_t   dst_al     = hex_round_up(dst_rb, sametype ? VLEN : 2 * VLEN);
+        const size_t   per_row    = sametype ? (2 * src_al) : (2 * (src_al + dst_al));
+        const size_t   blk_rows   = octx->ctx->vtcm_size / (dma_nth * per_row);
+        const uint32_t rpt        = (total_rows + dma_nth - 1) / dma_nth;
+        const uint32_t blk        = (uint32_t) (blk_rows < rpt ? blk_rows : rpt);
+        octx->src0_spad.size_per_thread = 2 * blk * src_al;
+        octx->src0_spad.size            = dma_nth * octx->src0_spad.size_per_thread;
+        octx->src0_spad.data            = octx->ctx->vtcm_base;
+        if (!sametype) {
+            octx->dst_spad.size_per_thread = 2 * blk * dst_al;
+            octx->dst_spad.size            = dma_nth * octx->dst_spad.size_per_thread;
+            octx->dst_spad.data            = octx->src0_spad.data + octx->src0_spad.size;
+        }
+        ct.total_rows            = total_rows;
+        ct.src0_nrows_per_thread = rpt;
+        ct.block_rows            = blk;
+        ct.src_row_bytes         = src_rb;
+        ct.dst_row_bytes         = dst_rb;
+        ct.src_spad_row          = src_al;
+        ct.dst_spad_row          = dst_al;
+        ct.src_contig            = (nb02 == (size_t) ne01 * nb01) && (nb03 == (size_t) ne02 * nb02);
+        ct.dst_contig            = (nb2  == (size_t) ne1  * nb1)  && (nb3  == (size_t) ne2  * nb2);
+
+        worker_pool_run_func(octx->ctx->worker_pool,
+                             sametype ? cpy_thread_dma_sametype : cpy_thread_dma_convert, &ct, dma_nth);
+        octx->dst_dma_written = true;
+        return HTP_STATUS_OK;
+    }
+
+    if (src0->flags & HTP_TENSOR_COMPUTE) {
+        hex_l2flush((void *) src0->data, src0->size);
+    }
+    if ((dst->data & (HEX_L2_LINE_SIZE - 1)) || (dst->size & (HEX_L2_LINE_SIZE - 1))) {
+        Q6_dccleaninva_A((void *) dst->data);
+        Q6_dccleaninva_A((void *) (dst->data + dst->size - 1));
+    }
+
+    const uint32_t n_threads = nr < octx->n_threads ? nr : octx->n_threads;
     ct.src0_nrows_per_thread = (nr + n_threads - 1) / n_threads;
 
     worker_callback_t copy_fun;
