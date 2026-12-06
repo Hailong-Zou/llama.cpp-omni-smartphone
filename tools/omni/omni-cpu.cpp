@@ -15,12 +15,14 @@
 #include <sched.h>
 #endif
 
-// V: the vocoder (the T2W thread is worker 0, on cpu3); llm: the decode (and lm_head) workers on cpu4-6, the LLM
-// thread on cpu7; the encoder thread (VPM) and its worker on cpu0-1, the APM thread and its worker on cpu4-5; the TTS-LLM on
-// cpu7 (it runs after a decode chunk, so it rarely overlaps the decode). The decode workers spin in their barriers:
+// voc: the vocoder (the T2W thread is worker 0, on cpu5); llm: the decode (and lm_head) workers on cpu4-6, the LLM
+// thread on cpu7; the encoder thread (VPM) and its worker on cpu0-1, the APM thread and its worker on cpu4-5; the TTS-LLM
+// on cpu6-7. The vocoder and the TTS-LLM run between the decode of one chunk and the decode of the next (run
+// npuduplex_20261206_1712: the vocoder overlapped a decode in 2 of 15 windows, the TTS-LLM in none), so they take the
+// idle decode cores; their output does not depend on the thread count. The decode workers spin in their barriers:
 // the WALT governor sets the clock from busy time, and with sleeping barriers the decode cores ran at about 2.5 GHz
 // of 3.5 / 4.3 GHz (run npuduplex_20261127_2025)
-static const char * k_default_plan = "voc=0-3:4:strict/llm=4-7:4:strict:spin/vpm=0-1:2/apm=4-5:2/tts=7:1";
+static const char * k_default_plan = "voc=0-5:6:strict/llm=4-7:4:strict:spin/vpm=0-1:2/apm=4-5:2/tts=6-7:2";
 
 struct omni_cpu_entry {
     std::vector<int> cpus;   // ascending
