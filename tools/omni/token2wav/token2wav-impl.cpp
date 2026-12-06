@@ -11289,25 +11289,22 @@ bool Token2Wav::push_tokens_window(const int32_t *      tokens,
         token2wav_utils::fade_in_out_b1(wave_bt_out, voc_speech_cache_bt_, voc_speech_window_, (int64_t) kSourceCacheLen);
     }
 
-    if (is_final) {
-        // the final window plays its whole output, the held-back tail included: the next stream (the next turn)
-        // starts with empty vocoder caches, else it re-synthesizes and plays this tail (8 mel frames) again
-        voc_mel_cache_bct_.clear();
-        voc_cache_source_bt1_.clear();
-        voc_Tc_ = 0;
-        voc_speech_cache_bt_.clear();
-    } else {
+    {
         const int64_t      C       = Token2Mel::kMelChannels;
         const int64_t      T_total = (int64_t) mel_in_bct.size() / C;
         std::vector<float> next_mel_cache;
         token2wav_utils::crop_bct_tail_b1(mel_in_bct, C, T_total, (int64_t) kMelCacheLen, next_mel_cache);
         voc_mel_cache_bct_.swap(next_mel_cache);
+    }
 
+    {
         std::vector<float> next_source_cache;
         token2wav_utils::crop_t_tail_b1(out_source_bt1, (int64_t) kSourceCacheLen, next_source_cache);
         voc_cache_source_bt1_.swap(next_source_cache);
         voc_Tc_ = (int64_t) voc_cache_source_bt1_.size();
+    }
 
+    {
         std::vector<float> next_speech_cache;
         token2wav_utils::crop_t_tail_b1(wave_bt_out, (int64_t) kSourceCacheLen, next_speech_cache);
         voc_speech_cache_bt_.swap(next_speech_cache);
