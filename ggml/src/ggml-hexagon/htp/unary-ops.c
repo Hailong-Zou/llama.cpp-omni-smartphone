@@ -447,7 +447,25 @@ static void hvx_fast_norm_affine_row(const uint8_t * restrict src,
     #undef AFF_ADD
 }
 
-// Batched 32-row rsqrt path for short rows (row_elems == 64, e.g. QK-norm 64:50:8:2)
+// Sums of 32 vectors (one per row) into one vector, lane k = sum of row k: vdeal pairs adjacent lanes, as the
+// rotations of hvx_vec_reduce_sum_f32 do, so each sum is bit-identical to that reduction. v is overwritten.
+static inline HVX_Vector hvx_vec_reduce_sum_f32_x32(HVX_Vector * v) {
+    for (int n = 32; n > 1; n /= 2) {
+        for (int i = 0; i < n / 2; i++) {
+            const HVX_VectorPair p = Q6_W_vdeal_VVR(v[2 * i + 1], v[2 * i], -4);
+            v[i] = hvx_vec_add_f32_f32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+        }
+    }
+    return v[0];
+}
+
+// lane k of v in all lanes
+static inline HVX_Vector hvx_vec_lane_f32(HVX_Vector v, uint32_t k) {
+    return hvx_vec_repl_f32(Q6_V_vror_VR(v, k * sizeof(float)));
+}
+
+// QK-norm rows of 64 (e.g. 64:50:8:2), 32 rows at a time: the row sums of a block are reduced into one vector and
+// the mean, variance and rsqrt are computed for all its rows at once
 static void norm_affine_64_batched(const uint8_t * restrict src,
                                    const uint8_t * restrict w,
                                    const uint8_t * restrict b,
@@ -464,9 +482,8 @@ static void norm_affine_64_batched(const uint8_t * restrict src,
     const HVX_Vector vb1  = ((const HVX_Vector *) b)[1];
     const HVX_Vector zero = Q6_V_vzero();
 
-    float mean_buf[32]  __attribute__((aligned(128)));
-    float var_buf[32]   __attribute__((aligned(128)));
-    float scale_buf[32] __attribute__((aligned(128)));
+    HVX_Vector sq[32];
+    HVX_Vector sx[32];
 
 #if __HVX_ARCH__ < 79
     #define AFF_MUL(a, c) Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, c))
@@ -478,32 +495,29 @@ static void norm_affine_64_batched(const uint8_t * restrict src,
 
     for (uint32_t r0 = 0; r0 < num_rows; r0 += 32) {
         const uint32_t cnt = MIN(32u, num_rows - r0);
-        for (uint32_t k = 0; k < cnt; k++) {
-            const HVX_Vector * restrict vs = (const HVX_Vector *) (src + (r0 + k) * src_row_size);
-            const HVX_Vector x0 = vs[0];
-            const HVX_Vector x1 = vs[1];
-            HVX_Vector sum_sq = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, x0), Q6_Vqf32_vmpy_VsfVsf(x1, x1));
-            HVX_Vector sum_x  = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(x0, zero), Q6_Vqf32_vadd_VsfVsf(x1, zero));
-            sum_sq = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum_sq));
-            sum_x  = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum_x));
-            HVX_Vector mean_sq = Q6_Vqf32_vmpy_VsfVsf(sum_sq, denom_v);
-            HVX_Vector mean_x  = Q6_Vqf32_vmpy_VsfVsf(sum_x,  denom_v);
-            HVX_Vector mx_sf   = Q6_Vsf_equals_Vqf32(mean_x);
-            HVX_Vector var_eps = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
-                Q6_Vqf32_vsub_Vqf32Vqf32(mean_sq, Q6_Vqf32_vmpy_VsfVsf(mx_sf, mx_sf)), epsilon_v));
-            mean_buf[k] = hvx_vec_get_f32(mx_sf);
-            var_buf[k]  = hvx_vec_get_f32(var_eps);
+        for (uint32_t k = 0; k < 32; k++) {
+            if (k < cnt) {
+                const HVX_Vector * restrict vs = (const HVX_Vector *) (src + (r0 + k) * src_row_size);
+                const HVX_Vector x0 = vs[0];
+                const HVX_Vector x1 = vs[1];
+                sq[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, x0), Q6_Vqf32_vmpy_VsfVsf(x1, x1)));
+                sx[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(x0, zero), Q6_Vqf32_vadd_VsfVsf(x1, zero)));
+            } else {
+                sq[k] = zero;
+                sx[k] = zero;
+            }
         }
-        for (uint32_t k = cnt; k < 32; k++) {
-            var_buf[k] = 1.0f;
-        }
-        *(HVX_Vector *) scale_buf = hvx_vec_rsqrt_f32(*(const HVX_Vector *) var_buf);
+        const HVX_Vector mean_sq = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_reduce_sum_f32_x32(sq), denom_v);
+        const HVX_Vector mean_x  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_vec_reduce_sum_f32_x32(sx), denom_v));
+        const HVX_Vector var_eps = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+            Q6_Vqf32_vsub_Vqf32Vqf32(mean_sq, Q6_Vqf32_vmpy_VsfVsf(mean_x, mean_x)), epsilon_v));
+        const HVX_Vector scale   = hvx_vec_rsqrt_f32(var_eps);
 
         for (uint32_t k = 0; k < cnt; k++) {
             const HVX_Vector * restrict vs = (const HVX_Vector *) (src + (r0 + k) * src_row_size);
             HVX_Vector * restrict       vd = (HVX_Vector *) (dst + (r0 + k) * dst_row_size);
-            const HVX_Vector m_b = hvx_vec_splat_f32(mean_buf[k]);
-            const HVX_Vector s_b = hvx_vec_splat_f32(scale_buf[k]);
+            const HVX_Vector m_b = hvx_vec_lane_f32(mean_x, k);
+            const HVX_Vector s_b = hvx_vec_lane_f32(scale, k);
             HVX_Vector y0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(vs[0], m_b)), s_b));
             HVX_Vector y1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(vs[1], m_b)), s_b));
             y0 = AFF_ADD(AFF_MUL(y0, vw0), vb0);
