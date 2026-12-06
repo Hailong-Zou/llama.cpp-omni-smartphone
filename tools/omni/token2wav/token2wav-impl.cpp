@@ -9729,10 +9729,9 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
             sess_->buf_state_dev = runner_alloc_tensors(ggml_backend_get_default_buffer_type(loader_.backend()),
                                                         { sess_->est_cnn_cache, sess_->est_k_cache, sess_->est_v_cache,
                                                           sess_->est_t_freq, sess_->conf_cnn_cache,
-                                                          sess_->conf_att_cache });
-            sess_->buf_state_cpu = runner_alloc_tensors(ggml_backend_get_default_buffer_type(loader_.backend_cpu()),
-                                                        { sess_->chunk_token_ids_tb, sess_->spk_cb });
-            if (!sess_->buf_state_dev || !sess_->buf_state_cpu) {
+                                                          sess_->conf_att_cache, sess_->chunk_token_ids_tb,
+                                                          sess_->spk_cb });
+            if (!sess_->buf_state_dev) {
                 sess_->clear();
                 return false;
             }
