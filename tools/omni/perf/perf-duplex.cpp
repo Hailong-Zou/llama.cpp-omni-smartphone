@@ -381,7 +381,7 @@ static void show_usage(const char * prog_name) {
         "                      (默认: duplex_omni_test_case 共 36 帧)\n"
         "  --stream-interval <ms>  push frame 的最小间隔 (默认 1000=模拟真实流式)\n"
         "  --img-lead-ms <ms>      每帧图片在 chunk 结束(push 音频)前多少 ms 提交并先做 VPM (默认 500;0=与音频一起)\n"
-        "  --vpm-slot              每帧图片在 chunk 开始时提交,encoder 自选 VPM 启动时刻 (OMNI_VPM_TS_*)\n"
+        "  --vpm-slot              每帧图片在 chunk 开始时提交,encoder 自选 VPM 启动时刻 (OMNI_VPM_TS_*;默认开启)\n"
         "  --drain-idle-ms <ms>    末尾 TTS 排空的连续空闲判据 (默认 3000;CPU 上建议 60000,\n"
         "                          声码器单块 10-18s,过短会把在计算的音频块误判为结束)\n"
         "  --drain-max-ms <ms>     末尾 TTS 排空的总超时上限 (默认 120000;超时 JSON drain=false)\n"
@@ -415,7 +415,7 @@ int main(int argc, char ** argv) {
     bool run_test = false;
     int  stream_interval_ms = 1000;  // 默认模拟真实 1s 流式输入
     int  img_lead_ms = 500;          // 视频帧取 chunk 中点那一刻：chunk 结束前 500 ms 提交图片
-    bool vpm_slot = false;           // 图像槽位模式（见 duplex_perf_run）
+    bool vpm_slot = true;            // 图像槽位模式（见 duplex_perf_run）
     // 末尾 TTS 排空参数:默认值与 omni.h 的 omni_duplex_drain_tts_audio 缺省一致;
     // CPU 上声码器单块 10-18s,默认 idle 3s 会把在算的块误判为结束,由 run_test.sh 调大
     int  drain_idle_ms = 3000;
