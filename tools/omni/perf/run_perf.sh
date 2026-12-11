@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build}"
@@ -58,6 +58,7 @@ echo "[run_perf] 进帧间隔=${INTERVAL}ms  输出=${JSON_PATH}"
 
 echo ""
 echo "[run_perf] 生成可行性报告 ..."
+command -v python3 >/dev/null || { echo "[run_perf] 没有 python3(手机上):把 ${OUTPUT_DIR} 取回主机后运行 analyze_perf.py"; exit 0; }
 set +e
 python3 "${SCRIPT_DIR}/analyze_perf.py" "${JSON_PATH}" --interval-ms "${INTERVAL}" --md "${MD_PATH}"
 RC=$?
