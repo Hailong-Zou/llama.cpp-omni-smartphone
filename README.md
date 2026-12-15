@@ -1,15 +1,22 @@
-# MiniCPM-o 4.5 full duplex on Snapdragon 8 Elite (CPU + NPU)
+# MiniCPM-o 4.5 Full-Duplex on Snapdragon 8 Elite (CPU + NPU)
+
+This repository is the official implementation of our paper:
+
+**[Enabling Real-Time Full-Duplex Omni-Modal Inference on Smartphones](https://arxiv.org/abs/2612.21977)**
+
+To the best of our knowledge, this is the first open-source implementation to demonstrate near-real-time full-duplex audiovisual inference with MiniCPM-o 4.5 entirely on a smartphone.
 
 This repository runs MiniCPM-o 4.5 in full-duplex mode on a Snapdragon 8 Elite phone (SM8750, Hexagon v79).
 All work runs on the CPU and on the Hexagon NPU (HTP). The code does not use the GPU.
 We tested only SM8750 with Hexagon v79. The build in this guide makes only the v79 HTP library.
 The base of this code is llama.cpp-omni at upstream commit `8730567`.
 
+[![arXiv](https://img.shields.io/badge/arXiv-2612.21977-b31b1b.svg)](https://arxiv.org/abs/2612.21977)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Android SM8750](https://img.shields.io/badge/Platform-Android%20SM8750-green)](#1-requirements)
 [![Backends: CPU + Hexagon NPU](https://img.shields.io/badge/Backends-CPU%20%2B%20Hexagon%20NPU-purple)](docs/SM8750_CONFIG.md)
 
-[Requirements](#1-requirements) | [Models](#2-models) | [Build](#3-build) | [Deploy](#4-deploy) | [Run](#5-run) | [Analyze](#6-analyze) | [Results](#7-results) | [Acknowledgements](#acknowledgements)
+[Requirements](#1-requirements) | [Models](#2-models) | [Build](#3-build) | [Deploy](#4-deploy) | [Run](#5-run) | [Analyze](#6-analyze) | [Results](#7-results) | [Citation](#citation) | [Acknowledgements](#acknowledgements)
 
 > **Highlight:** the e2e first response is 969 ms (P50) on SM8750, in run `npuduplex_20261206_1905`.
 
@@ -222,6 +229,20 @@ Run `npuduplex_20261206_1905` used SM8750, Android 15, screen on, battery 85 % a
 | P50 | 969 |
 
 The values change from run to run.
+
+## Citation
+
+If you find our work or this repository useful in your research, please cite our paper:
+
+```bibtex
+@article{zou2026enabling,
+  title   = {Enabling Real-Time Full-Duplex Omni-Modal Inference on Smartphones},
+  author  = {Zou, Hailong and Lin, Kaiwen and Li, Maoliang and Han, Taohong and Chen, Jiayu and Zheng, Zihao and Yang, Jiawei and Chi, Haoze and Chen, Xiang},
+  journal = {arXiv preprint arXiv:2612.21977},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2612.21977}
+}
+```
 
 ## Acknowledgements
 
