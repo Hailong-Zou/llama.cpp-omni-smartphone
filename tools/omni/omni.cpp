@@ -4151,11 +4151,11 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     if (duplex_mode) {
         ctx_omni->length_penalty = 1.1f;  // official duplex default (core/schemas/duplex.py)
         // official "basic" sliding window: above high_water, drop the oldest units (never the system prompt) to low_water.
-        // 3400-3900 tokens = 39-45 s of conversation (a listen unit is 79 tokens). Frame prefill (77 tokens, HTP0/HTP1,
-        // full clocks): 272 ms at 2000 tokens, 335 ms at 4000. The official 4000/3500 does not fit n_ctx 4096 with one unit.
+        // 2120-2200 tokens = about 26 s of conversation (a listen unit is 79 tokens), the size of the old duplex slide.
+        // A window of 3400-3900 gave twice the playback gaps (longer KV for the frame prefill, decode and TTS).
         ctx_omni->sliding_window_config.mode              = "basic";
-        ctx_omni->sliding_window_config.high_water_tokens = 3900;
-        ctx_omni->sliding_window_config.low_water_tokens  = 3400;
+        ctx_omni->sliding_window_config.high_water_tokens = 2200;
+        ctx_omni->sliding_window_config.low_water_tokens  = 2120;
     }
     ctx_omni->base_output_dir = base_output_dir;  // 🔧 [多实例支持] 设置可配置的输出目录
     print_with_timestamp("media_type = %d, duplex_mode = %d, base_output_dir = %s\n", media_type, duplex_mode, base_output_dir.c_str());
