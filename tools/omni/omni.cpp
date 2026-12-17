@@ -4151,11 +4151,11 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     if (duplex_mode) {
         ctx_omni->length_penalty = 1.1f;  // official duplex default (core/schemas/duplex.py)
         // official "basic" sliding window: above high_water, drop the oldest units (never the system prompt) to low_water.
-        // 2120-2200 tokens = about 26 s of conversation (a listen unit is 79 tokens), the size of the old duplex slide.
-        // A window of 3400-3900 gave twice the playback gaps (longer KV for the frame prefill, decode and TTS).
+        // 1700-2200 tokens = 20-26 s of conversation (a listen unit is 79 tokens), about the old duplex slide.
+        // 500 tokens apart: one slide (K-shift) in about 6 listen frames. Only at listen units (duplex_window_enforce).
         ctx_omni->sliding_window_config.mode              = "basic";
         ctx_omni->sliding_window_config.high_water_tokens = 2200;
-        ctx_omni->sliding_window_config.low_water_tokens  = 2120;
+        ctx_omni->sliding_window_config.low_water_tokens  = 1700;
     }
     ctx_omni->base_output_dir = base_output_dir;  // 🔧 [多实例支持] 设置可配置的输出目录
     print_with_timestamp("media_type = %d, duplex_mode = %d, base_output_dir = %s\n", media_type, duplex_mode, base_output_dir.c_str());
@@ -10454,6 +10454,17 @@ static inline void append_raw_emb(std::vector<float> & fused,
     fused_ntok += n_tokens;
 }
 
+// duplex window: slide only at the start of a listen unit, not while generating, while the TTS is busy or while
+// speaking (as the old duplex slide). A slide shifts the whole KV cache: about +250 ms on the next prefill.
+// Near n_ctx the slide is forced.
+static void duplex_window_enforce(omni_context * ctx_omni) {
+    const bool force = ctx_omni->n_past >= (int) llama_n_ctx(ctx_omni->ctx_llama) - 512;
+    if (!force && (ctx_omni->text_streaming || !ctx_omni->speek_done || !ctx_omni->slide_last_was_listen.load())) {
+        return;
+    }
+    sliding_window_enforce(ctx_omni);
+}
+
 // ---------------------------------------------------------------------------
 // Stage 3: fused prefill 路径。
 // 把一个 chunk 的 "<unit><image>" + vision_embed + "</image>" + (slices)
@@ -10473,7 +10484,7 @@ static bool duplex_do_prefill_one_fused(omni_context * ctx_omni, common_params *
     duplex_drop_spec_speak(ctx_omni);
     if (ctx_omni->sliding_window_config.mode != "off") {
         // official finalize_unit: the window acts when the unit before has ended
-        sliding_window_enforce(ctx_omni);
+        duplex_window_enforce(ctx_omni);
     }
     int  n_past_0 = ctx_omni->n_past;
 
@@ -10656,7 +10667,7 @@ static void duplex_do_prefill_one(omni_context * ctx_omni, common_params * param
     }
 
     if (ctx_omni->sliding_window_config.mode != "off") {
-        sliding_window_enforce(ctx_omni);
+        duplex_window_enforce(ctx_omni);
     }
 
     auto t_end = std::chrono::high_resolution_clock::now();
