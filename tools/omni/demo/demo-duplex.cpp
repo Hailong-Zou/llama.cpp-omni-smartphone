@@ -13,6 +13,8 @@
 //                                   SPEAK frame of the turn (the definition of analyze_perf.py)
 // Downlink, binary: one audio chunk of audio_output_cb: float64 session time (ms), int32 audio turn, int32 is_final,
 // then float32 samples at 24 kHz. All values are little endian.
+// The program keeps each received second in <-o>/demo_in_<start time>/NNNN.wav and NNNN.jpg (NNNN from 0000), the file
+// names of the test case. To send a live session again: demo-replay.py <url> <that folder>/ <number of wav files> <out>.
 
 #include "omni-impl.h"
 #include "omni.h"
@@ -28,6 +30,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -101,7 +104,6 @@ struct Demo {
 
     std::mutex                              mtx;  // the fields below
     std::unordered_map<int64_t, double>     push_ms;  // chunk seq -> push time
-    std::unordered_map<int64_t, InputChunk> files;    // chunk seq -> its input files
     std::vector<SpeakTurn>                  speak_turns;
     size_t                                  next_speak  = 0;  // first SPEAK turn without audio
     bool                                    in_speak    = false;
@@ -166,7 +168,6 @@ static void send_json(const json & j) {
         {
             std::lock_guard<std::mutex> lk(g_demo.mtx);
             g_demo.push_ms[c.seq] = now_ms();
-            g_demo.files[c.seq]   = std::move(c);
         }
         omni_duplex_push_frame(ctx, frame);
         c = early ? std::move(next) : g_demo.inputs.pop();
@@ -184,13 +185,10 @@ static void send_json(const json & j) {
 
         double     t_push;
         int        turn = -1;
-        InputChunk in;
         {
             std::lock_guard<std::mutex> lk(g_demo.mtx);
             t_push = g_demo.push_ms[r.user_seq];
             g_demo.push_ms.erase(r.user_seq);
-            in = std::move(g_demo.files[r.user_seq]);
-            g_demo.files.erase(r.user_seq);
             if (r.is_speak) {
                 if (!g_demo.in_speak) {
                     g_demo.speak_turns.push_back({ next_turn_id++, t_push, t_done });
@@ -201,8 +199,6 @@ static void send_json(const json & j) {
                 g_demo.in_speak = false;
             }
         }
-        std::filesystem::remove(in.wav);
-        std::filesystem::remove(in.jpg);
 
         send_json({ { "type", "frame" },          { "seq", r.user_seq },        { "frame_id", r.frame_id },
                     { "ok", r.ok },               { "speak", r.is_speak },      { "turn", turn },
@@ -272,7 +268,8 @@ static void on_audio(const float * samples, int n_samples, int /*sample_rate*/, 
 static void show_usage(const char * prog) {
     printf("usage: %s -m <llm.gguf> --vision <vision.gguf> --audio <audio.gguf> --tts <tts.gguf> [--port <n>] [-o <dir>]\n"
            "  --port <n>  port on 127.0.0.1 for the page and the WebSocket (default 8080)\n"
-           "  -o <dir>    output folder of the session: wav and text of the replies (default ./tools/omni/output)\n"
+           "  -o <dir>    output folder of the session: wav and text of the replies, and the received audio and\n"
+           "              images in demo_in_<start time>/ (default ./tools/omni/output)\n"
            "Run it in the work folder: it reads tools/omni/demo/demo-duplex.html and\n"
            "tools/omni/assets/default_ref_audio/default_ref_audio.wav.\n",
            prog);
@@ -332,8 +329,12 @@ int main(int argc, char ** argv) {
     }
     g_t0 = clk::now();
 
-    const std::string in_dir = output_dir + "/demo_in";
+    char start_time[32];
+    const std::time_t now = std::time(nullptr);
+    std::strftime(start_time, sizeof(start_time), "%Y%m%d_%H%M%S", std::localtime(&now));
+    const std::string in_dir = output_dir + "/demo_in_" + start_time;
     std::filesystem::create_directories(in_dir);
+    printf("[demo] received audio and images go to %s/\n", in_dir.c_str());
 
     std::thread(pusher_thread, ctx).detach();
     std::thread(result_thread, ctx).detach();
@@ -358,7 +359,9 @@ int main(int argc, char ** argv) {
         while (ws.read(msg) == httplib::ws::Binary) {
             const clk::time_point t_recv = clk::now();
             seq++;
-            const std::string base = in_dir + "/" + std::to_string(seq);
+            char name[32];
+            snprintf(name, sizeof(name), "/%04lld", (long long) (seq - 1));
+            const std::string base = in_dir + name;
             write_wav16k(base + ".wav", msg.data(), 32000);
             std::ofstream(base + ".jpg", std::ios::binary).write(msg.data() + 32000, msg.size() - 32000);
             g_demo.inputs.push({ seq, t_recv, base + ".wav", base + ".jpg" });
