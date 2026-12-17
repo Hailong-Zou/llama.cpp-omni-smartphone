@@ -5,6 +5,8 @@
 // The session stays open until the program stops: Stop and Start on the page keep the conversation context.
 //
 // Uplink, one binary message per second: 16000 int16 samples (1 s, 16 kHz, mono), then one JPEG image.
+// Uplink, text: one JSON line for each audio chunk the page plays ({"type":"play", ...}: session time of the chunk,
+// arrival and start on the audio clock of the page). The program appends it to <session folder>/play.jsonl.
 // The program pushes the message like perf-duplex in vpm-slot mode: the image at t_beg = receive time (chunk start),
 // the audio at t_end = t_beg + 1 s (chunk end), or at once when the next message arrives before t_end.
 // Downlink, text (JSON):
@@ -48,6 +50,25 @@ static clk::time_point g_t0;  // session clock: all times in the messages are ms
 
 static double now_ms() {
     return std::chrono::duration<double, std::milli>(clk::now() - g_t0).count();
+}
+
+void print_with_timestamp(const char * format, ...);  // omni.cpp: wall clock time, then the line
+
+static std::string g_cpu_temp;  // temp file of the thermal zone cpuss-0-0
+
+static std::string read_line(const std::string & path) {
+    std::ifstream f(path);
+    std::string   s;
+    std::getline(f, s);
+    return s;
+}
+
+// CPU clocks in kHz (current/cap of policy0 = cores 0-5 and policy6 = cores 6-7) and CPU temperature in m°C
+static std::string cpu_state() {
+    const std::string c = "/sys/devices/system/cpu/cpufreq/policy";
+    return "cpu0 " + read_line(c + "0/scaling_cur_freq") + "/" + read_line(c + "0/scaling_max_freq") + " cpu6 " +
+           read_line(c + "6/scaling_cur_freq") + "/" + read_line(c + "6/scaling_max_freq") + " temp " +
+           read_line(g_cpu_temp);
 }
 
 template <typename T> struct Queue {
@@ -200,13 +221,15 @@ static void send_json(const json & j) {
             }
         }
 
+        const std::string text = utf8_complete(carry, r.text);
         send_json({ { "type", "frame" },          { "seq", r.user_seq },        { "frame_id", r.frame_id },
                     { "ok", r.ok },               { "speak", r.is_speak },      { "turn", turn },
-                    { "text", utf8_complete(carry, r.text) },
+                    { "text", text },
                     { "t_push", t_push },         { "t_done", t_done },         { "ms_decode", r.ms_decode },
                     { "ms_total", r.ms_total },   { "n_past", r.n_past_after } });
-        printf("--- Chunk %lld --- decode %.1fms | e2e %.1fms | n_past %d | %s\n", (long long) r.user_seq, r.ms_decode,
-               r.ms_total, r.n_past_after, r.is_speak ? "<|speak|>" : "<|listen|>");
+        print_with_timestamp("--- Chunk %lld --- decode %.1fms | e2e %.1fms | n_past %d | %s | t_done %.1f | %s | %s\n",
+                             (long long) r.user_seq, r.ms_decode, r.ms_total, r.n_past_after,
+                             r.is_speak ? "<|speak|>" : "<|listen|>", t_done, cpu_state().c_str(), text.c_str());
     }
 }
 
@@ -334,7 +357,13 @@ int main(int argc, char ** argv) {
     std::strftime(start_time, sizeof(start_time), "%Y%m%d_%H%M%S", std::localtime(&now));
     const std::string in_dir = output_dir + "/demo_in_" + start_time;
     std::filesystem::create_directories(in_dir);
-    printf("[demo] received audio and images go to %s/\n", in_dir.c_str());
+    print_with_timestamp("[demo] received audio and images go to %s/ (session clock 0 = the time of this line)\n",
+                         in_dir.c_str());
+    for (const auto & e : std::filesystem::directory_iterator("/sys/class/thermal")) {
+        if (read_line(e.path().string() + "/type") == "cpuss-0-0") {
+            g_cpu_temp = e.path().string() + "/temp";
+        }
+    }
 
     std::thread(pusher_thread, ctx).detach();
     std::thread(result_thread, ctx).detach();
@@ -354,9 +383,15 @@ int main(int argc, char ** argv) {
             g_demo.ws = &ws;
         }
         printf("[demo] page connected\n");
-        static int64_t seq = 0;
-        std::string    msg;
-        while (ws.read(msg) == httplib::ws::Binary) {
+        static int64_t          seq = 0;
+        std::string             msg;
+        std::ofstream           play(in_dir + "/play.jsonl", std::ios::app);
+        httplib::ws::ReadResult rr;
+        while ((rr = ws.read(msg)) != httplib::ws::Fail) {
+            if (rr == httplib::ws::Text) {  // playback record of one audio chunk
+                play << msg << std::endl;
+                continue;
+            }
             const clk::time_point t_recv = clk::now();
             seq++;
             char name[32];

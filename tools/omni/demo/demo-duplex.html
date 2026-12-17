@@ -143,20 +143,28 @@ function onCapture(e) {
 }
 
 // Chunks play back to back; on an empty queue the next chunk starts JITTER_MS later.
+// Returns the arrival time and the start time on the audio clock (s).
 function playChunk(samples) {
   const buf = ctx.createBuffer(1, samples.length, OUT_RATE);
   buf.copyToChannel(samples, 0);
   const src = ctx.createBufferSource();
   src.buffer = buf;
   src.connect(ctx.destination);
-  if (playAt < ctx.currentTime) playAt = ctx.currentTime + JITTER_MS / 1000;
+  const arrive = ctx.currentTime;
+  if (playAt < arrive) playAt = arrive + JITTER_MS / 1000;
   src.start(playAt);
+  const start = playAt;
   playAt += buf.duration;
+  return [arrive, start];
 }
 
 function onMessage(e) {
   if (e.data instanceof ArrayBuffer) {            // audio: f64 time, i32 turn, i32 final, f32 samples
-    playChunk(new Float32Array(e.data, 16));
+    const v = new DataView(e.data), samples = new Float32Array(e.data, 16);
+    const [arrive, start] = playChunk(samples);
+    // playback record for the timing analysis (play.jsonl on the phone)
+    e.target.send(JSON.stringify({ type: "play", t: v.getFloat64(0, true), turn: v.getInt32(8, true),
+                                   final: v.getInt32(12, true), n: samples.length, arrive: arrive, start: start }));
     return;
   }
   const m = JSON.parse(e.data);
