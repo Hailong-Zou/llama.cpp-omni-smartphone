@@ -1038,115 +1038,8 @@ struct omni_embed * omni_audio_embed_make_with_filename(struct audition_ctx * ct
 static void kv_cache_slide_window(struct omni_context* ctx_omni, common_params* params, int chunk_size) {
     const int n_ctx = params->n_ctx;
 
-    // ==================== 双工模式：按轮次边界智能清理 ====================
+    // duplex: the unit window of the official code (sliding_window_enforce at the start of each unit)
     if (ctx_omni->duplex_mode) {
-        const int duplex_trigger = std::max(ctx_omni->n_keep, n_ctx - 2048);
-
-        if (ctx_omni->n_past + chunk_size < duplex_trigger) {
-            return;
-        }
-
-        // defer：生成中 / TTS 忙 / 正在 SPEAK 时不滑窗，除非快要撞上 n_ctx 硬限制
-        bool generating    = ctx_omni->text_streaming;
-        bool tts_busy      = !ctx_omni->speek_done;
-        bool mid_speak     = !ctx_omni->slide_last_was_listen.load();
-        bool force_slide   = (ctx_omni->n_past + chunk_size >= n_ctx - 512);
-
-        if (!force_slide && (generating || tts_busy || mid_speak)) {
-            return;
-        }
-        if (force_slide) {
-            print_with_timestamp("⚠️ slide FORCE: n_past=%d approaching n_ctx=%d\n",
-                                 ctx_omni->n_past, n_ctx);
-        }
-
-        int old_n_past = ctx_omni->n_past;
-        const auto& rounds = ctx_omni->round_start_positions;
-        const int total_rounds = (int)rounds.size();
-
-        print_with_timestamp("⚠️ slide TRIGGERED: n_past=%d, chunk=%d, trigger=%d, n_ctx=%d, n_keep=%d, rounds=%d\n",
-                             ctx_omni->n_past, chunk_size, duplex_trigger, n_ctx,
-                             ctx_omni->n_keep, total_rounds);
-
-        if (total_rounds < 2) {
-            // 轮次边界不足（一轮超长对话）：不做全量清空，尽量保留最近一段 KV。
-            // 原行为是丢掉 [n_keep, n_past)，模型立刻失忆 → 连续长对话下触发后模型会
-            // 陷入长时间 LISTEN / 彻底失控（case 3、case 4）。
-            // 改为按 tail window 保留最近 target_keep_tokens，通过左移 KV 对齐位置。
-            const int target_keep_tokens = std::max(n_ctx / 4, 2048);
-            int keep_from = ctx_omni->n_past - target_keep_tokens;
-            keep_from = std::max(keep_from, ctx_omni->n_keep);
-            int n_discard = keep_from - ctx_omni->n_keep;
-
-            if (n_discard <= 0) {
-                print_with_timestamp("⚠️ slide skipped (rounds<2): nothing to discard (n_past=%d, target_keep=%d)\n",
-                                     ctx_omni->n_past, target_keep_tokens);
-            } else {
-                llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
-                if (mem) {
-                    llama_memory_seq_rm(mem, 0, ctx_omni->n_keep, keep_from);
-                    llama_memory_seq_add(mem, 0, keep_from, ctx_omni->n_past, -n_discard);
-                }
-                ctx_omni->n_past -= n_discard;
-                // 没有可信的 round boundary 了，清空以避免后续按错位的 boundary 切割
-                ctx_omni->round_start_positions.clear();
-                if (ctx_omni->ctx_tts_llama) {
-                    llama_memory_t tts_mem = llama_get_memory(ctx_omni->ctx_tts_llama);
-                    if (tts_mem) llama_memory_seq_rm(tts_mem, 0, 0, -1);
-                    ctx_omni->tts_n_past_accumulated = 0;
-                    ctx_omni->tts_all_generated_tokens.clear();
-                    ctx_omni->tts_condition_saved = false;
-                }
-                print_with_timestamp("⚠️ slide DONE: rounds<2 tail-keep: n_past %d→%d, freed %d (kept last %d), TTS KV cleared\n",
-                                     old_n_past, ctx_omni->n_past, n_discard, target_keep_tokens);
-            }
-        } else {
-            // 保留约 n_ctx/4 的上下文，按 round boundary 对齐截断
-            const int target_keep_tokens = std::max(n_ctx / 4, 2048);
-            const int min_keep_from_pos  = ctx_omni->n_past - target_keep_tokens;
-
-            int keep_from = rounds[total_rounds - 2];
-            for (int i = 0; i <= total_rounds - 2; i++) {
-                if (rounds[i] >= min_keep_from_pos) {
-                    keep_from = rounds[i];
-                    break;
-                }
-            }
-            keep_from = std::max(keep_from, ctx_omni->n_keep);
-
-            int n_discard = keep_from - ctx_omni->n_keep;
-
-            if (n_discard <= 0) {
-                print_with_timestamp("⚠️ slide: nothing to discard (keep_from=%d <= n_keep=%d)\n",
-                                     keep_from, ctx_omni->n_keep);
-            } else {
-                llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
-                if (mem) {
-                    llama_memory_seq_rm(mem, 0, ctx_omni->n_keep, keep_from);
-                    llama_memory_seq_add(mem, 0, keep_from, ctx_omni->n_past, -n_discard);
-                }
-                ctx_omni->n_past -= n_discard;
-
-                std::vector<int> new_rounds;
-                for (int i = 0; i < total_rounds; i++) {
-                    if (rounds[i] > keep_from) {
-                        new_rounds.push_back(rounds[i] - n_discard);
-                    }
-                }
-                ctx_omni->round_start_positions = new_rounds;
-
-                if (ctx_omni->ctx_tts_llama) {
-                    llama_memory_t tts_mem = llama_get_memory(ctx_omni->ctx_tts_llama);
-                    if (tts_mem) llama_memory_seq_rm(tts_mem, 0, 0, -1);
-                    ctx_omni->tts_n_past_accumulated = 0;
-                    ctx_omni->tts_all_generated_tokens.clear();
-                    ctx_omni->tts_condition_saved = false;
-                }
-
-                print_with_timestamp("⚠️ slide DONE: n_past %d→%d, freed %d, boundaries_kept=%d, TTS KV cleared\n",
-                                     old_n_past, ctx_omni->n_past, n_discard, (int)new_rounds.size());
-            }
-        }
         return;
     }
 
@@ -4257,6 +4150,12 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     ctx_omni->duplex_mode = duplex_mode;
     if (duplex_mode) {
         ctx_omni->length_penalty = 1.1f;  // official duplex default (core/schemas/duplex.py)
+        // official "basic" sliding window: above high_water, drop the oldest units (never the system prompt) to low_water.
+        // 3400-3900 tokens = 39-45 s of conversation (a listen unit is 79 tokens). Frame prefill (77 tokens, HTP0/HTP1,
+        // full clocks): 272 ms at 2000 tokens, 335 ms at 4000. The official 4000/3500 does not fit n_ctx 4096 with one unit.
+        ctx_omni->sliding_window_config.mode              = "basic";
+        ctx_omni->sliding_window_config.high_water_tokens = 3900;
+        ctx_omni->sliding_window_config.low_water_tokens  = 3400;
     }
     ctx_omni->base_output_dir = base_output_dir;  // 🔧 [多实例支持] 设置可配置的输出目录
     print_with_timestamp("media_type = %d, duplex_mode = %d, base_output_dir = %s\n", media_type, duplex_mode, base_output_dir.c_str());
@@ -10572,6 +10471,10 @@ static bool duplex_do_prefill_one_fused(omni_context * ctx_omni, common_params *
 
     auto t_begin  = std::chrono::high_resolution_clock::now();
     duplex_drop_spec_speak(ctx_omni);
+    if (ctx_omni->sliding_window_config.mode != "off") {
+        // official finalize_unit: the window acts when the unit before has ended
+        sliding_window_enforce(ctx_omni);
+    }
     int  n_past_0 = ctx_omni->n_past;
 
     int n_audio_tokens = (hidden_size > 0)
@@ -10665,7 +10568,6 @@ static bool duplex_do_prefill_one_fused(omni_context * ctx_omni, common_params *
     if (ctx_omni->sliding_window_config.mode != "off") {
         std::string input_type = has_vision ? "omni" : "audio";
         sliding_window_register_unit_end(ctx_omni, input_type, {}, false);
-        sliding_window_enforce(ctx_omni);
     }
 
     auto t_end = std::chrono::high_resolution_clock::now();
@@ -10826,12 +10728,18 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     if (ctx_omni->force_listen_used < ctx_omni->force_listen_count) {
         ctx_omni->force_listen_used++;
         duplex_drop_spec_speak(ctx_omni);
+        if (ctx_omni->sliding_window_config.mode != "off") {
+            sliding_window_register_unit_start(ctx_omni);
+        }
         if (ctx_omni->special_token_listen >= 0) {
             common_sampler_accept(ctx_omni->ctx_sampler, ctx_omni->special_token_listen, true);
             defer_token(ctx_omni->special_token_listen);
         }
         if (ctx_omni->special_token_unit_end >= 0) {
             defer_token(ctx_omni->special_token_unit_end);
+        }
+        if (ctx_omni->sliding_window_config.mode != "off") {
+            sliding_window_register_unit_end(ctx_omni, "response", {}, true);
         }
         ctx_omni->slide_last_was_listen = true;
         ctx_omni->ended_with_listen     = true;
