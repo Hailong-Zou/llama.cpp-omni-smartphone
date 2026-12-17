@@ -193,6 +193,7 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->wav_turn_base = 0;
     octx->round_start_positions.clear();
     octx->force_listen_used = 0;
+    octx->duplex_sampled.clear();
 
     octx->tts_all_generated_tokens.clear();
     octx->tts_token_buffer.clear();

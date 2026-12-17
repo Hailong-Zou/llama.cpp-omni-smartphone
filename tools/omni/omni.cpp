@@ -44,6 +44,7 @@
 #include <cmath>
 #include <sstream>
 #include <random>
+#include <functional>
 #include <cstdarg>
 #if defined(__linux__)
 #include <sys/resource.h>
@@ -1396,46 +1397,66 @@ static const char * llama_loop(struct omni_context * ctx_omni, common_params *pa
 // spec_pos != nullptr && *spec_pos >= 0: the prefill also wrote a <|speak|> row at *spec_pos (== *n_past) and output
 // two rows; the token is sampled from the row before it. <|speak|> keeps the row and needs no forward, any other
 // token removes it.
+// Duplex token choice: StreamDecoder.decode, mode "sampling", of the official MiniCPM-o 4.5 code (MiniCPMO45/utils.py).
+// 1. A sample from the unchanged distribution decides <|chunk_eos|>.
+// 2. Else: no <|tts_pad|>; repetition penalty (logit / penalty_repeat) on the tokens of step 2 in the last
+//    penalty_last_n; length_penalty on <|turn_eos|>; listen_prob_scale on <|listen|>; temperature, top-k, top-p.
+static llama_token duplex_sample(struct omni_context * ctx_omni, const common_params_sampling & sp, struct common_sampler * smpl, float * logits) {
+    const int      n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)));
+    std::mt19937 & rng     = *static_cast<std::mt19937 *>(common_sampler_get_rng(smpl));
+
+    const float mx  = *std::max_element(logits, logits + n_vocab);
+    double      sum = 0.0;
+    for (int i = 0; i < n_vocab; i++) {
+        sum += std::exp((double) logits[i] - mx);
+    }
+    if (std::uniform_real_distribution<double>(0.0, sum)(rng) < std::exp((double) logits[ctx_omni->special_token_chunk_eos] - mx)) {
+        return ctx_omni->special_token_chunk_eos;
+    }
+
+    logits[ctx_omni->special_token_tts_pad] = -INFINITY;
+    std::vector<llama_token> & hist = ctx_omni->duplex_sampled;
+    const size_t n_hist = std::min<size_t>(hist.size(), sp.penalty_last_n);
+    for (llama_token t : std::set<llama_token>(hist.end() - n_hist, hist.end())) {
+        logits[t] /= sp.penalty_repeat;
+    }
+    float & turn_eos = logits[ctx_omni->special_token_turn_eos];
+    turn_eos = turn_eos > 0 ? turn_eos / ctx_omni->length_penalty : turn_eos * ctx_omni->length_penalty;
+    logits[ctx_omni->special_token_listen] *= ctx_omni->listen_prob_scale;
+
+    // top-k keeps the ties of the k-th logit; the temperature does not change the order
+    const int          k = sp.top_k > 0 ? std::min(sp.top_k, n_vocab) : n_vocab;
+    std::vector<float> v(logits, logits + n_vocab);
+    std::nth_element(v.begin(), v.begin() + (k - 1), v.end(), std::greater<float>());
+    std::vector<llama_token> cand;
+    for (int i = 0; i < n_vocab; i++) {
+        if (logits[i] >= v[k - 1]) {
+            cand.push_back(i);
+        }
+    }
+    std::sort(cand.begin(), cand.end(), [&](llama_token a, llama_token b) { return logits[a] > logits[b]; });
+    std::vector<double> p(cand.size());
+    double              p_sum = 0.0;
+    for (size_t i = 0; i < cand.size(); i++) {
+        p[i] = std::exp(((double) logits[cand[i]] - logits[cand[0]]) / sp.temp);
+        p_sum += p[i];
+    }
+    // top-p keeps the tokens up to and with the first one where the sum of the probabilities goes above top_p
+    size_t n_keep = 0;
+    double cum    = 0.0;
+    while (n_keep < cand.size() && (n_keep == 0 || cum <= sp.top_p)) {
+        cum += p[n_keep] / p_sum;
+        n_keep++;
+    }
+    const llama_token id = cand[std::discrete_distribution<size_t>(p.begin(), p.begin() + n_keep)(rng)];
+    hist.push_back(id);
+    return id;
+}
+
 static const char * sample_with_hidden_and_token(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past, float *& hidden_states, llama_token & token_id, std::vector<llama_token> * defer = nullptr, int * spec_pos = nullptr) {
     const bool spec = spec_pos && *spec_pos >= 0;
     const int  idx  = spec ? -2 : -1;
     float * logits = llama_get_logits_ith(ctx_omni->ctx_llama, idx);
-    
-    // 🔧 [双工模式] 在采样前调整 logits
-    if (ctx_omni->duplex_mode) {
-        if (logits != nullptr) {
-            // 1. 调整 <|listen|> 的 logit（listen_prob_scale）
-            // listen_prob_scale > 1.0 会增加 <|listen|> 的概率，让模型更倾向于先听
-            if (ctx_omni->special_token_listen >= 0) {
-                // 使用 listen_prob_scale 调整 <|listen|> 的 logit
-                // 默认值 1.0 不改变，> 1.0 增加 listen 概率
-                // 这里我们使用加法而不是乘法，因为 logit 可能是负数
-                // 添加一个偏置值来增加 listen 的概率
-                // listen_prob_bias = log(listen_prob_scale) ≈ (listen_prob_scale - 1.0) for small values
-                float listen_bias = (ctx_omni->listen_prob_scale - 1.0f) * 2.0f;  // 放大效果
-                logits[ctx_omni->special_token_listen] += listen_bias;
-            }
-            
-            // 2. 🔧 [与 Python 对齐] 禁止采样 <|tts_pad|> token
-            // Python: self.forbidden_token_ids = [self.tts_pad_id] + list(bad_token_ids)
-            //         logits[:, self.forbidden_token_ids] = float("-inf")
-            // <|tts_pad|> 是填充 token，模型不应该主动生成它
-            // 如果不禁止，模型可能生成 <|speak|> → <|tts_pad|> → <|chunk_eos|>，导致无有效输出
-            if (ctx_omni->special_token_tts_pad >= 0) {
-                logits[ctx_omni->special_token_tts_pad] = -INFINITY;
-            }
-
-            // 3. Duplex 模式下对 <|turn_eos|> 应用长度惩罚，让 Python 透传的配置真正生效
-            if (ctx_omni->length_penalty != 1.0f && ctx_omni->special_token_turn_eos >= 0) {
-                float eos_logit = logits[ctx_omni->special_token_turn_eos];
-                if (eos_logit > 0) {
-                    logits[ctx_omni->special_token_turn_eos] = eos_logit / ctx_omni->length_penalty;
-                } else {
-                    logits[ctx_omni->special_token_turn_eos] = eos_logit * ctx_omni->length_penalty;
-                }
-            }
-        }
-    }
     
     // 🔧 [Length Penalty] 调整 EOS token 的 logit 值（单工模式）
     // length_penalty > 1.0 会降低 EOS 概率，让模型生成更长的输出
@@ -1452,7 +1473,8 @@ static const char * sample_with_hidden_and_token(struct common_sampler * smpl, s
         }
     }
     
-    const llama_token id = common_sampler_sample(smpl, ctx_omni->ctx_llama, idx);
+    const llama_token id = ctx_omni->duplex_mode ? duplex_sample(ctx_omni, params->sampling, smpl, logits)
+                                                 : common_sampler_sample(smpl, ctx_omni->ctx_llama, idx);
     token_id = id;  // 保存token ID
     common_sampler_accept(smpl, id, true);
     static std::string ret;
@@ -4218,6 +4240,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     ctx_omni->media_type = media_type;
     ctx_omni->use_tts = use_tts;
     ctx_omni->duplex_mode = duplex_mode;
+    if (duplex_mode) {
+        ctx_omni->length_penalty = 1.1f;  // official duplex default (core/schemas/duplex.py)
+    }
     ctx_omni->base_output_dir = base_output_dir;  // 🔧 [多实例支持] 设置可配置的输出目录
     print_with_timestamp("media_type = %d, duplex_mode = %d, base_output_dir = %s\n", media_type, duplex_mode, base_output_dir.c_str());
     // 🔧 [对齐 Python MiniCPM-o-4_5-latest] prompt 格式

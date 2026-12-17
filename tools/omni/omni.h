@@ -315,6 +315,10 @@ struct omni_context {
     // 1.0: Python 默认
     float listen_prob_scale = 1.0f;
 
+    // Tokens chosen by duplex_sample in its second step (StreamDecoder.generated_tokens of the official code),
+    // for the repetition penalty. Clear it when a new duplex session starts.
+    std::vector<llama_token> duplex_sampled;
+
     // 会话开局强制 LISTEN 的 chunk 数（与 Python duplex_config.force_listen_count 对齐）
     // 防止 browser 打开 MediaStreamTrack 时的瞬态噪声 + 强 system prompt 组合
     // 导致模型在第一 chunk 就 SPEAK 产生"抢答"。

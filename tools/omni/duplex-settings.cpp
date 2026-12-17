@@ -71,5 +71,11 @@ std::string omni_duplex_settings(common_params & params) {
         uint32_t     seed     = seed_env ? (uint32_t) std::strtoul(seed_env, nullptr, 10) : 42u;
         params.sampling.seed  = seed;
     }
+    // Duplex LLM sampling of the official MiniCPM-o 4.5 demo (core/schemas/duplex.py)
+    params.sampling.temp           = 0.7f;
+    params.sampling.top_k          = 20;
+    params.sampling.top_p          = 0.8f;
+    params.sampling.penalty_repeat = 1.05f;
+    params.sampling.penalty_last_n = 512;
     return token2wav_device;
 }
