@@ -1473,12 +1473,27 @@ static const char * sample_with_hidden_and_token(struct common_sampler * smpl, s
         }
     }
     
-    const llama_token id = ctx_omni->duplex_mode ? duplex_sample(ctx_omni, params->sampling, smpl, logits)
-                                                 : common_sampler_sample(smpl, ctx_omni->ctx_llama, idx);
+    llama_token id = ctx_omni->duplex_mode ? duplex_sample(ctx_omni, params->sampling, smpl, logits)
+                                           : common_sampler_sample(smpl, ctx_omni->ctx_llama, idx);
+    bool continue_turn = false;
+    if (ctx_omni->duplex_mode) {
+        // official streaming_generate: before the <|turn_eos|> of a turn, <|listen|> becomes <|tts_bos|> (continue to speak)
+        if (id == ctx_omni->special_token_listen && !ctx_omni->current_turn_ended) {
+            print_with_timestamp("Duplex decode: <|listen|> before <|turn_eos|>, continue with <|tts_bos|>\n");
+            id            = ctx_omni->tts_bos_token_id;
+            continue_turn = true;
+        }
+        if (id != ctx_omni->special_token_listen && id != ctx_omni->special_token_chunk_eos
+            && id != ctx_omni->special_token_chunk_tts_eos) {
+            ctx_omni->current_turn_ended = id == ctx_omni->special_token_turn_eos;
+        }
+    }
     token_id = id;  // 保存token ID
     common_sampler_accept(smpl, id, true);
     static std::string ret;
-    if (llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)), id)) {
+    if (continue_turn) {
+        ret.clear();  // <|tts_bos|> has no text
+    } else if (llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)), id)) {
         ret = "</s>";
     } else {
         ret = common_token_to_piece(ctx_omni->ctx_llama, id);
@@ -10817,7 +10832,6 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         }
         ctx_omni->slide_last_was_listen = true;
         ctx_omni->ended_with_listen     = true;
-        ctx_omni->current_turn_ended    = false;
         if (ctx_omni->use_tts) {
             ctx_omni->speek_done = true;
         }
@@ -11873,7 +11887,6 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
             }
             ctx_omni->slide_last_was_listen = true;
             ctx_omni->ended_with_listen = true;
-            ctx_omni->current_turn_ended = false;
             if (ctx_omni->use_tts) {
                 ctx_omni->speek_done = true;
             }
