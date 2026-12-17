@@ -4293,9 +4293,10 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         ctx_omni->audio_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
         ctx_omni->audio_assistant_prompt = "<|audio_end|><|im_end|>\n";
         
-        // 🔧 [修复] Omni 双工模式：也需要嵌入参考音频，格式与 Audio 双工相同
-        ctx_omni->omni_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
-        ctx_omni->omni_assistant_prompt = "<|audio_end|><|im_end|>\n";
+        // 🔧 [修复] Omni 双工模式：也需要嵌入参考音频
+        // System prompt of the official video call (core/processors/unified.py), without a newline after <|im_end|>
+        ctx_omni->omni_voice_clone_prompt = "<|im_start|>system\nStreaming Omni Conversation.\n<|audio_start|>";
+        ctx_omni->omni_assistant_prompt = "<|audio_end|><|im_end|>";
     } else {
         // 🔧 [与 Python 对齐] 非双工模式 Audio 格式 (audio_assistant 模式)
         // 格式: <|im_start|>system\n...<|im_end|>\n<|im_start|>user\n
@@ -5139,8 +5140,8 @@ void omni_set_language(struct omni_context * ctx_omni, const std::string & lang)
         // 双工模式：prompt 固定使用英文（与 Python 对齐）
         ctx_omni->audio_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
         ctx_omni->audio_assistant_prompt = "<|audio_end|><|im_end|>\n";
-        ctx_omni->omni_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
-        ctx_omni->omni_assistant_prompt = "<|audio_end|><|im_end|>\n";
+        ctx_omni->omni_voice_clone_prompt = "<|im_start|>system\nStreaming Omni Conversation.\n<|audio_start|>";
+        ctx_omni->omni_assistant_prompt = "<|audio_end|><|im_end|>";
     } else {
         // 非双工模式（audio_assistant 模式）：根据语言设置 prompt
         if (lang == "en") {
