@@ -179,7 +179,7 @@ target_compile_features(${TARGET_DUPLEX_TEST} PRIVATE cxx_std_17)
 
 # 双工可行性 profiling（低侵入：仅复用 omni API + audio_output_cb 钩子）
 set(TARGET_DUPLEX_PERF llama-omni-perf-duplex)
-add_executable         (${TARGET_DUPLEX_PERF} perf/perf-duplex.cpp)
+add_executable         (${TARGET_DUPLEX_PERF} perf/perf-duplex.cpp duplex-settings.cpp)
 set_target_properties  (${TARGET_DUPLEX_PERF} PROPERTIES OUTPUT_NAME llama-omni-perf-duplex)
 target_link_libraries  (${TARGET_DUPLEX_PERF} PRIVATE llama-common omni Threads::Threads)
 target_compile_features(${TARGET_DUPLEX_PERF} PRIVATE cxx_std_17)
