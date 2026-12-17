@@ -5956,9 +5956,10 @@ static bool generate_audio_tokens_local(
     const int audio_bos_token_id = 151687;
     const int num_audio_tokens = 6562;
     // 🔧 [单双工适配] max_audio_tokens:
-    // - 双工模式: 26 (与 Python 对齐，max_token_per_chunk = 25 + 1)
+    // - 双工模式: 25. The official generate_chunk(max_new_token = 25 + 1) samples 26 tokens and returns
+    //   new_tokens[:, 0:t]: the 26th token is not kept and not fed back. Each unit keeps 25 tokens (1.0 s).
     // - 单工模式: 500 (允许更长的生成，靠 EOS 结束)
-    const int max_audio_tokens = ctx_omni->duplex_mode ? 26 : 500;
+    const int max_audio_tokens = ctx_omni->duplex_mode ? 25 : 500;
     print_with_timestamp("TTS Local: mode=%s, max_audio_tokens=%d\n", 
                          ctx_omni->duplex_mode ? "duplex" : "simplex", max_audio_tokens);
     
@@ -6094,10 +6095,11 @@ static bool generate_audio_tokens_local(
     //   max_token_per_chunk = 25 + 1  # 26
     //   min_token_per_chunk = 25 + 1  # 26
     //   if end_of_turn: min_token_per_chunk = 0
+    //   Of the 26, generate_chunk keeps 25 (see max_audio_tokens): no EOS in the 25 tokens that stay.
     // - 单工模式: 设置最小 100 个 tokens，防止 TTS 过早生成 EOS
     //   10 个中文字约需要 100-150 个 audio tokens (每字 10-15 tokens)
     const int min_new_tokens = ctx_omni->duplex_mode ? 
-        (is_end_of_turn ? 0 : 26) : 
+        (is_end_of_turn ? 0 : 25) : 
         100;  // 🔧 单工模式：至少生成 100 个 tokens 防止过早 EOS
     
     // 🚀 流水线优化：Token2Wav需要28个tokens (25+3 lookahead)才能输出音频
