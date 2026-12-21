@@ -189,12 +189,26 @@ function onMessage(e) {
   }
 }
 
+// The browser can open the Android capture stream after getUserMedia returns. An AudioContext opened before it
+// plays with the media usage instead of the voice communication usage (HeyTap browser: no sound after a restart).
+// Thus the AudioContext waits for the first microphone data.
+function micData(stream) {
+  return new Promise((resolve) => {
+    const rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => {
+      if (e.data.size > 0) { rec.ondataavailable = null; rec.stop(); resolve(); }
+    };
+    rec.start(50);
+  });
+}
+
 async function start() {
   startBtn.disabled = true;
   micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, channelCount: 1 } });
   await listCameras();
   await openCamera();
   await listCameras();
+  await micData(micStream);
   ctx = new AudioContext();
   await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([CAPTURE_WORKLET], { type: "text/javascript" })));
   resampler = new Resampler(ctx.sampleRate, IN_RATE);
@@ -231,7 +245,11 @@ function stop() {
   startBtn.disabled = false;
 }
 
-startBtn.onclick = () => start().catch((err) => { $("conn").textContent = "error: " + err.message; startBtn.disabled = false; });
+startBtn.onclick = () => start().catch((err) => {
+  $("conn").textContent = "error: " + err.message;
+  for (const s of [micStream, camStream]) if (s) s.getTracks().forEach((t) => t.stop());
+  startBtn.disabled = false;
+});
 stopBtn.onclick = stop;
 cameraSel.onchange = () => { if (camStream && ws) openCamera(); };
 listCameras();
