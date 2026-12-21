@@ -1,22 +1,28 @@
 // demo-duplex: real full-duplex conversation with MiniCPM-o 4.5, all inference on the phone.
 //
-// The program loads the models with the tuned settings of perf-duplex (duplex-settings.h), starts one duplex session,
-// and then serves the page tools/omni/demo/demo-duplex.html (GET /) and one WebSocket (/ws) on 127.0.0.1:<port>.
-// The session stays open until the program stops: Stop and Start on the page keep the conversation context.
+// The program serves the page tools/omni/demo/demo-duplex.html (GET /) and one WebSocket (/ws) on 127.0.0.1:<port>.
+// It loads no model and uses no NPU. A page that connects to /ws starts a session: the program starts itself again as
+// the session process (--session <folder>), which loads the models with the tuned settings of perf-duplex
+// (duplex-settings.h) and runs one duplex session. The session ends when the page sends "stop" or closes: the program
+// stops the session process, and with it all its threads, memory and NPU sessions. Each session starts from nothing.
+// One session at a time: a second page gets "busy".
 //
 // Uplink, one binary message per second: 16000 int16 samples (1 s, 16 kHz, mono), then one JPEG image.
-// Uplink, text: one JSON line for each audio chunk the page plays ({"type":"play", ...}: session time of the chunk,
-// arrival and start on the audio clock of the page). The program appends it to <session folder>/play.jsonl.
-// The program pushes the message like perf-duplex in vpm-slot mode: the image at t_beg = receive time (chunk start),
+// Uplink, text: {"type":"stop"} ends the session. One JSON line for each audio chunk the page plays ({"type":"play",
+// ...}: session time of the chunk, arrival and start on the audio clock of the page): the program appends it to
+// <session folder>/play.jsonl.
+// The session pushes the message like perf-duplex in vpm-slot mode: the image at t_beg = receive time (chunk start),
 // the audio at t_end = t_beg + 1 s (chunk end), or at once when the next message arrives before t_end.
 // Downlink, text (JSON):
+//   {"type":"state", "state":s}     s = starting (the models load), in session, stopping, ready (session ended), busy
 //   {"type":"frame", ...}           result of one frame: LISTEN/SPEAK, text, times on the session clock (ms)
 //   {"type":"first_response", ...}  first response of a SPEAK turn: first wav arrival minus the push of the first
 //                                   SPEAK frame of the turn (the definition of analyze_perf.py)
 // Downlink, binary: one audio chunk of audio_output_cb: float64 session time (ms), int32 audio turn, int32 is_final,
 // then float32 samples at 24 kHz. All values are little endian.
-// The program keeps each received second in <-o>/demo_in_<start time>/NNNN.wav and NNNN.jpg (NNNN from 0000), the file
-// names of the test case. To send a live session again: demo-replay.py <url> <that folder>/ <number of wav files> <out>.
+// Session folder <-o>/demo_in_<start time>/: each received second as NNNN.wav and NNNN.jpg (NNNN from 0000, the file
+// names of the test case), play.jsonl, and the output of the session (tts_wav/, llm_debug/, ...). To send a live
+// session again: demo-replay.py <url> <that folder>/ <number of wav files> <out>.
 
 #include "omni-impl.h"
 #include "omni.h"
@@ -30,6 +36,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -42,6 +49,10 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 using json  = nlohmann::json;
 using clk   = std::chrono::high_resolution_clock;
@@ -120,7 +131,7 @@ struct SpeakTurn {
 };
 
 struct Demo {
-    Queue<InputChunk> inputs;  // WebSocket reader -> pusher
+    Queue<InputChunk> inputs;  // socket reader -> pusher
     Queue<OutMessage> out;     // all threads -> sender
 
     std::mutex                              mtx;  // the fields below
@@ -130,12 +141,59 @@ struct Demo {
     bool                                    in_speak    = false;
     int                                     audio_turn  = 0;
     bool                                    audio_open  = false;  // a chunk of audio_turn arrived
-
-    std::mutex              ws_mtx;
-    httplib::ws::WebSocket * ws = nullptr;  // the connected page, or nullptr
 };
 
 static Demo g_demo;
+
+// Messages between the program and its session process, on a socket pair (fd 3 in the session process):
+// uint32 length of type + payload, char type, payload.
+//   program -> session: 'I' one received second: int64 seq, int64 receive time (steady clock, ns); the files are
+//                       <session folder>/NNNN.wav and NNNN.jpg with NNNN = seq - 1
+//   session -> program: 'R' the session is ready, 'T' a text message for the page, 'B' a binary message for the page
+static const int k_session_fd = 3;
+
+static bool send_msg(int fd, char type, const std::string & payload) {
+    std::string m(4, '\0');
+    const uint32_t n = payload.size() + 1;
+    memcpy(&m[0], &n, 4);
+    m += type;
+    m += payload;
+    for (size_t off = 0; off < m.size();) {
+        const ssize_t r = send(fd, m.data() + off, m.size() - off, MSG_NOSIGNAL);
+        if (r <= 0) {
+            return false;
+        }
+        off += r;
+    }
+    return true;
+}
+
+static bool recv_all(int fd, char * p, size_t n) {
+    while (n > 0) {
+        const ssize_t r = recv(fd, p, n, 0);
+        if (r <= 0) {
+            return false;
+        }
+        p += r;
+        n -= r;
+    }
+    return true;
+}
+
+// false when the other process closed the socket
+static bool recv_msg(int fd, char & type, std::string & payload) {
+    uint32_t n;
+    if (!recv_all(fd, (char *) &n, 4)) {
+        return false;
+    }
+    std::string m(n, '\0');
+    if (!recv_all(fd, &m[0], n)) {
+        return false;
+    }
+    type    = m[0];
+    payload = m.substr(1);
+    return true;
+}
 
 static void write_wav16k(const std::string & path, const char * pcm, uint32_t n_bytes) {
     auto le32 = [](char * p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (char) (v >> (8 * i)); };
@@ -273,55 +331,29 @@ static void on_audio(const float * samples, int n_samples, int /*sample_rate*/, 
     }
 }
 
-// The only thread that writes to the WebSocket. Without a connected page it drops the messages.
+// The only thread of the session process that writes to the program.
 [[noreturn]] static void sender_thread() {
     while (true) {
-        OutMessage                  m = g_demo.out.pop();
-        std::lock_guard<std::mutex> lk(g_demo.ws_mtx);
-        if (g_demo.ws) {
-            if (m.binary) {
-                g_demo.ws->send(m.data.data(), m.data.size());
-            } else {
-                g_demo.ws->send(m.data);
-            }
-        }
+        const OutMessage m = g_demo.out.pop();
+        send_msg(k_session_fd, m.binary ? 'B' : 'T', m.data);
     }
 }
 
 static void show_usage(const char * prog) {
     printf("usage: %s -m <llm.gguf> --vision <vision.gguf> --audio <audio.gguf> --tts <tts.gguf> [--port <n>] [-o <dir>]\n"
            "  --port <n>  port on 127.0.0.1 for the page and the WebSocket (default 8080)\n"
-           "  -o <dir>    output folder of the session: wav and text of the replies, and the received audio and\n"
-           "              images in demo_in_<start time>/ (default ./tools/omni/output)\n"
+           "  -o <dir>    folder of the session folders demo_in_<start time>/ (default ./tools/omni/output)\n"
            "Run it in the work folder: it reads tools/omni/demo/demo-duplex.html and\n"
            "tools/omni/assets/default_ref_audio/default_ref_audio.wav.\n",
            prog);
 }
 
-int main(int argc, char ** argv) {
-    ggml_time_init();
-    setvbuf(stdout, nullptr, _IOLBF, 0);  // the program stops by a signal: keep no log lines in the buffer
-
+// The session process: loads the models, runs one duplex session with its output in the session folder, and talks to
+// the program on k_session_fd. It ends when the program stops it or closes the socket.
+static int run_session(const std::string & llm_path, const std::string & vision_path, const std::string & audio_path,
+                       const std::string & tts_path, const std::string & in_dir) {
     common_params params;
     std::string   token2wav_device = omni_duplex_settings(params);
-
-    std::string llm_path, vision_path, audio_path, tts_path;
-    std::string output_dir = "./tools/omni/output";
-    int         port       = 8080;
-    for (int i = 1; i < argc; i++) {
-        std::string arg = argv[i];
-        if (arg == "-m" && i + 1 < argc) { llm_path = argv[++i]; }
-        else if (arg == "--vision" && i + 1 < argc) { vision_path = argv[++i]; }
-        else if (arg == "--audio" && i + 1 < argc) { audio_path = argv[++i]; }
-        else if (arg == "--tts" && i + 1 < argc) { tts_path = argv[++i]; }
-        else if (arg == "--port" && i + 1 < argc) { port = std::atoi(argv[++i]); }
-        else if (arg == "-o" && i + 1 < argc) { output_dir = argv[++i]; }
-        else { show_usage(argv[0]); return 1; }
-    }
-    if (llm_path.empty() || vision_path.empty() || audio_path.empty() || tts_path.empty()) {
-        show_usage(argv[0]);
-        return 1;
-    }
 
     params.model.path   = llm_path;
     params.vpm_model    = vision_path;
@@ -337,7 +369,7 @@ int main(int argc, char ** argv) {
     omni_context * ctx = omni_init(&params, /*media_type=*/2, /*use_tts=*/true,
                                    tts_path.substr(0, tts_path.find_last_of('/')),
                                    /*tts_gpu_layers=*/0, token2wav_device, /*duplex_mode=*/true,
-                                   /*existing_model=*/nullptr, /*existing_ctx=*/nullptr, output_dir);
+                                   /*existing_model=*/nullptr, /*existing_ctx=*/nullptr, in_dir);
     if (ctx == nullptr) {
         fprintf(stderr, "Error: Failed to initialize omni context\n");
         return 1;
@@ -351,12 +383,6 @@ int main(int argc, char ** argv) {
         return 1;
     }
     g_t0 = clk::now();
-
-    char start_time[32];
-    const std::time_t now = std::time(nullptr);
-    std::strftime(start_time, sizeof(start_time), "%Y%m%d_%H%M%S", std::localtime(&now));
-    const std::string in_dir = output_dir + "/demo_in_" + start_time;
-    std::filesystem::create_directories(in_dir);
     print_with_timestamp("[demo] received audio and images go to %s/ (session clock 0 = the time of this line)\n",
                          in_dir.c_str());
     for (const auto & e : std::filesystem::directory_iterator("/sys/class/thermal")) {
@@ -368,6 +394,73 @@ int main(int argc, char ** argv) {
     std::thread(pusher_thread, ctx).detach();
     std::thread(result_thread, ctx).detach();
     std::thread(sender_thread).detach();
+    send_msg(k_session_fd, 'R', "");
+
+    char        type;
+    std::string m;
+    while (recv_msg(k_session_fd, type, m)) {  // 'I'
+        int64_t seq, t_recv;
+        memcpy(&seq, m.data(), 8);
+        memcpy(&t_recv, m.data() + 8, 8);
+        char name[32];
+        snprintf(name, sizeof(name), "/%04lld", (long long) (seq - 1));
+        const std::string base = in_dir + name;
+        g_demo.inputs.push({ seq, clk::time_point(clk::duration(t_recv)), base + ".wav", base + ".jpg" });
+    }
+    _exit(0);  // the program closed the socket; the threads still run, so no exit handlers
+}
+
+// Starts the session process (this program with --session) with fd on k_session_fd.
+static pid_t start_session(const std::vector<std::string> & args, int fd) {
+    std::vector<char *> a;
+    for (const std::string & s : args) {
+        a.push_back(const_cast<char *>(s.c_str()));
+    }
+    a.push_back(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fd, k_session_fd);
+        execv("/proc/self/exe", a.data());
+        _exit(127);
+    }
+    return pid;
+}
+
+// One session at a time. A page that connects while the stopped session process still ends waits for it.
+static struct {
+    std::mutex              mtx;
+    std::condition_variable cv;
+    bool                    active   = false;
+    bool                    stopping = false;
+} g_slot;
+
+int main(int argc, char ** argv) {
+    ggml_time_init();
+    setvbuf(stdout, nullptr, _IOLBF, 0);  // the program stops by a signal: keep no log lines in the buffer
+
+    std::string llm_path, vision_path, audio_path, tts_path, session_dir;
+    std::string output_dir = "./tools/omni/output";
+    int         port       = 8080;
+    for (int i = 1; i < argc; i++) {
+        std::string arg = argv[i];
+        if (arg == "-m" && i + 1 < argc) { llm_path = argv[++i]; }
+        else if (arg == "--vision" && i + 1 < argc) { vision_path = argv[++i]; }
+        else if (arg == "--audio" && i + 1 < argc) { audio_path = argv[++i]; }
+        else if (arg == "--tts" && i + 1 < argc) { tts_path = argv[++i]; }
+        else if (arg == "--port" && i + 1 < argc) { port = std::atoi(argv[++i]); }
+        else if (arg == "-o" && i + 1 < argc) { output_dir = argv[++i]; }
+        else if (arg == "--session" && i + 1 < argc) { session_dir = argv[++i]; }  // set by the program itself
+        else { show_usage(argv[0]); return 1; }
+    }
+    if (llm_path.empty() || vision_path.empty() || audio_path.empty() || tts_path.empty()) {
+        show_usage(argv[0]);
+        return 1;
+    }
+    if (!session_dir.empty()) {
+        return run_session(llm_path, vision_path, audio_path, tts_path, session_dir);
+    }
+    const std::vector<std::string> model_args = { argv[0], "-m", llm_path, "--vision", vision_path,
+                                                  "--audio", audio_path, "--tts", tts_path };
 
     httplib::Server svr;
     svr.set_tcp_nodelay(true);  // audio chunks go out at once
@@ -378,18 +471,67 @@ int main(int argc, char ** argv) {
         res.set_content(ss.str(), "text/html; charset=utf-8");
     });
     svr.WebSocket("/ws", [&](const httplib::Request &, httplib::ws::WebSocket & ws) {
+        std::mutex send_mtx;  // this handler and the forward thread write to the page
+        auto       send_state = [&](const char * s) {
+            std::lock_guard<std::mutex> lk(send_mtx);
+            ws.send(json({ { "type", "state" }, { "state", s } }).dump());
+        };
         {
-            std::lock_guard<std::mutex> lk(g_demo.ws_mtx);
-            g_demo.ws = &ws;
+            std::unique_lock<std::mutex> lk(g_slot.mtx);
+            g_slot.cv.wait(lk, [] { return !g_slot.stopping; });
+            if (g_slot.active) {
+                lk.unlock();
+                send_state("busy");
+                return;
+            }
+            g_slot.active = true;
         }
-        printf("[demo] page connected\n");
-        static int64_t          seq = 0;
+
+        char              start_time[32];
+        const std::time_t now = std::time(nullptr);
+        std::strftime(start_time, sizeof(start_time), "%Y%m%d_%H%M%S", std::localtime(&now));
+        const std::string in_dir = output_dir + "/demo_in_" + start_time;
+        std::filesystem::create_directories(in_dir);
+
+        int sv[2];
+        socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv);
+        std::vector<std::string> args = model_args;
+        args.push_back("--session");
+        args.push_back(in_dir);
+        const pid_t pid = start_session(args, sv[1]);
+        close(sv[1]);
+        printf("[demo] page connected: session process %d, folder %s/\n", (int) pid, in_dir.c_str());
+        send_state("starting");
+
+        // session process -> page
+        std::thread forward([&] {
+            char        type;
+            std::string m;
+            while (recv_msg(sv[0], type, m)) {
+                if (type == 'R') {
+                    send_state("in session");
+                    continue;
+                }
+                std::lock_guard<std::mutex> lk(send_mtx);
+                if (type == 'B') {
+                    ws.send(m.data(), m.size());
+                } else {
+                    ws.send(m);
+                }
+            }
+        });
+
+        // page -> session process, until the page sends "stop" or closes
+        int64_t                 seq = 0;
         std::string             msg;
         std::ofstream           play(in_dir + "/play.jsonl", std::ios::app);
         httplib::ws::ReadResult rr;
         while ((rr = ws.read(msg)) != httplib::ws::Fail) {
-            if (rr == httplib::ws::Text) {  // playback record of one audio chunk
-                play << msg << std::endl;
+            if (rr == httplib::ws::Text) {
+                if (json::parse(msg)["type"] == "stop") {
+                    break;
+                }
+                play << msg << std::endl;  // playback record of one audio chunk
                 continue;
             }
             const clk::time_point t_recv = clk::now();
@@ -399,15 +541,30 @@ int main(int argc, char ** argv) {
             const std::string base = in_dir + name;
             write_wav16k(base + ".wav", msg.data(), 32000);
             std::ofstream(base + ".jpg", std::ios::binary).write(msg.data() + 32000, msg.size() - 32000);
-            g_demo.inputs.push({ seq, t_recv, base + ".wav", base + ".jpg" });
+            std::string   in(16, '\0');
+            const int64_t t = t_recv.time_since_epoch().count();
+            memcpy(&in[0], &seq, 8);
+            memcpy(&in[8], &t, 8);
+            send_msg(sv[0], 'I', in);
         }
+
         {
-            std::lock_guard<std::mutex> lk(g_demo.ws_mtx);
-            if (g_demo.ws == &ws) {
-                g_demo.ws = nullptr;
-            }
+            std::lock_guard<std::mutex> lk(g_slot.mtx);
+            g_slot.stopping = true;
         }
-        printf("[demo] page disconnected\n");
+        send_state("stopping");
+        kill(pid, SIGTERM);
+        waitpid(pid, nullptr, 0);
+        forward.join();
+        close(sv[0]);
+        send_state("ready");
+        printf("[demo] session ended: folder %s/\n", in_dir.c_str());
+        {
+            std::lock_guard<std::mutex> lk(g_slot.mtx);
+            g_slot.active   = false;
+            g_slot.stopping = false;
+        }
+        g_slot.cv.notify_all();
     });
     printf("[demo] ready: http://localhost:%d\n", port);
     svr.listen("127.0.0.1", port);

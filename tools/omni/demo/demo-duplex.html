@@ -28,7 +28,7 @@
 </style>
 </head>
 <body>
-<header><h1>MiniCPM-o 4.5 full duplex</h1><span id="conn">stopped</span></header>
+<header><h1>MiniCPM-o 4.5 full duplex</h1><span id="conn">ready</span></header>
 <main>
   <section id="left">
     <video id="preview" autoplay muted playsinline></video>
@@ -168,7 +168,9 @@ function onMessage(e) {
     return;
   }
   const m = JSON.parse(e.data);
-  if (m.type === "frame") {
+  if (m.type === "state") {
+    onState(m.state);
+  } else if (m.type === "frame") {
     $("state").textContent = m.speak ? "SPEAK" : "LISTEN";
     $("state").className = m.speak ? "speak" : "listen";
     if (m.speak && m.turn !== curTurn) {
@@ -204,6 +206,7 @@ function micData(stream) {
 
 async function start() {
   startBtn.disabled = true;
+  $("conn").textContent = "starting";
   micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, channelCount: 1 } });
   await listCameras();
   await openCamera();
@@ -216,19 +219,36 @@ async function start() {
   ws = new WebSocket("ws://" + location.host + "/ws");
   ws.binaryType = "arraybuffer";
   ws.onmessage = onMessage;
-  ws.onclose = stop;
-  ws.onopen = () => {
-    $("conn").textContent = "connected, mic " + ctx.sampleRate + " Hz";
+  ws.onclose = () => release("disconnected");
+  ws.onopen = () => { stopBtn.disabled = false; };
+}
+
+// The server sends the session state: starting (the models load), in session, stopping, ready (the session ended),
+// busy (another page is in a session). Audio and images go to the server only in session.
+function onState(s) {
+  if (s === "in session") {
+    $("conn").textContent = "in session, mic " + ctx.sampleRate + " Hz";
     micSource = ctx.createMediaStreamSource(micStream);
     capNode = new AudioWorkletNode(ctx, "capture");
     capNode.port.onmessage = onCapture;
     micSource.connect(capNode);
     capNode.connect(ctx.destination);           // the node outputs silence; the connection keeps it running
-    stopBtn.disabled = false;
-  };
+  } else if (s === "ready" || s === "busy") {
+    release(s === "busy" ? "busy: another page is in a session" : "ready");
+  } else {
+    $("conn").textContent = s;
+  }
 }
 
+// Stop: the server ends the session and then sends "ready".
 function stop() {
+  stopBtn.disabled = true;
+  if (micSource) micSource.disconnect();
+  $("conn").textContent = "stopping";
+  ws.send(JSON.stringify({ type: "stop" }));
+}
+
+function release(text) {
   if (!ws) return;
   const w = ws; ws = null;
   w.onclose = null;
@@ -240,7 +260,7 @@ function stop() {
   camStream.getTracks().forEach((t) => t.stop());
   ctx.close();
   micSource = capNode = null;
-  $("conn").textContent = "stopped";
+  $("conn").textContent = text;
   stopBtn.disabled = true;
   startBtn.disabled = false;
 }

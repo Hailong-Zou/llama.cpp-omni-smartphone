@@ -2,7 +2,8 @@
 """Replay a duplex test case through the WebSocket of demo-duplex, one frame per second.
 
 Each message has the format of the page: the 16000 int16 samples of <prefix>NNNN.wav, then the bytes of
-<prefix>NNNN.jpg. The script needs only the Python standard library.
+<prefix>NNNN.jpg. Like the page, the script sends the first frame when demo-duplex sends the state "in session",
+and it ends the session when it closes the WebSocket. The script needs only the Python standard library.
 
 Output in <out_dir>:
   perf_report.json     frames and audio chunks in the format of perf-duplex (input of analyze_perf.py);
@@ -119,6 +120,8 @@ def main():
     frames, audio_chunks, first, texts = [], [], [], []
     audio = {}
     state = {"last_audio": time.monotonic(), "closed": False}
+    in_session = threading.Event()
+    t_connect = time.monotonic()
     ws = WebSocket(args.url)
 
     def reader():
@@ -144,6 +147,10 @@ def main():
                                    "text_len": len(m["text"].encode()), "text": m["text"]})
                     print(f"frame {m['seq']:4d} {'SPEAK ' if m['speak'] else 'LISTEN'} n_past {m['n_past']:5d} "
                           f"{m['text']}", flush=True)
+                elif m["type"] == "state":
+                    print(f"state {m['state']} after {time.monotonic() - t_connect:.1f} s", flush=True)
+                    if m["state"] == "in session":
+                        in_session.set()
                 elif m["type"] == "first_response":
                     first.append(m)
                     print(f"first response turn {m['turn']}: {m['ms']:.0f} ms", flush=True)
@@ -153,6 +160,7 @@ def main():
     th = threading.Thread(target=reader, daemon=True)
     th.start()
 
+    in_session.wait()
     t0 = time.monotonic()
     for k in range(total):
         time.sleep(max(0.0, t0 + k - time.monotonic()))
