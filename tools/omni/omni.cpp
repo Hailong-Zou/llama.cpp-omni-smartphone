@@ -1347,7 +1347,7 @@ static llama_token duplex_sample(struct omni_context * ctx_omni, const common_pa
     return id;
 }
 
-static const char * sample_with_hidden_and_token(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past, float *& hidden_states, llama_token & token_id, std::vector<llama_token> * defer = nullptr, int * spec_pos = nullptr) {
+static const char * sample_with_hidden_and_token(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past, float *& hidden_states, llama_token & token_id, std::vector<llama_token> * defer = nullptr, int * spec_pos = nullptr, std::string * unit_text = nullptr) {
     const bool spec = spec_pos && *spec_pos >= 0;
     const int  idx  = spec ? -2 : -1;
     float * logits = llama_get_logits_ith(ctx_omni->ctx_llama, idx);
@@ -1380,6 +1380,18 @@ static const char * sample_with_hidden_and_token(struct common_sampler * smpl, s
         if (id != ctx_omni->special_token_listen && id != ctx_omni->special_token_chunk_eos
             && id != ctx_omni->special_token_chunk_tts_eos) {
             ctx_omni->current_turn_ended = id == ctx_omni->special_token_turn_eos;
+        }
+    }
+    // official streaming_generate: after the first token of a unit, a token that makes the unit text (special tokens
+    // not counted) 28 characters or longer is not fed, and <|chunk_eos|> ends the unit
+    if (unit_text && !is_end_token(ctx_omni, id)) {
+        const std::string text    = *unit_text + common_token_to_piece(ctx_omni->ctx_llama, id, false);
+        const long        n_chars = std::count_if(text.begin(), text.end(), [](char c) { return (c & 0xc0) != 0x80; });
+        if (n_chars >= 28) {
+            print_with_timestamp("Duplex decode: unit text reaches %ld chars, <|chunk_eos|>\n", n_chars);
+            id = ctx_omni->special_token_chunk_eos;
+        } else {
+            *unit_text = text;
         }
     }
     token_id = id;  // 保存token ID
@@ -1421,8 +1433,8 @@ static const char * llama_loop_with_hidden(struct omni_context * ctx_omni, commo
 }
 
 // 新增：返回token ID的版本
-static const char * llama_loop_with_hidden_and_token(struct omni_context * ctx_omni, common_params *params, struct common_sampler * smpl, int &n_past, float *& hidden_states, llama_token & token_id, std::vector<llama_token> * defer = nullptr, int * spec_pos = nullptr) {
-    const char * tmp = sample_with_hidden_and_token(smpl, ctx_omni, params, &n_past, hidden_states, token_id, defer, spec_pos);
+static const char * llama_loop_with_hidden_and_token(struct omni_context * ctx_omni, common_params *params, struct common_sampler * smpl, int &n_past, float *& hidden_states, llama_token & token_id, std::vector<llama_token> * defer = nullptr, int * spec_pos = nullptr, std::string * unit_text = nullptr) {
+    const char * tmp = sample_with_hidden_and_token(smpl, ctx_omni, params, &n_past, hidden_states, token_id, defer, spec_pos, unit_text);
     return tmp;
 }
 
@@ -10772,11 +10784,14 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
     // ---- 采样主循环（搬自老 stream_decode duplex 分支） ----
     const int max_tgt_len = params->n_predict < 0 ? params->n_ctx : params->n_predict;
-    const int step_size   = 10;   // chunk 推送给 TTS 的 LLM token 数量
+    // official streaming_generate unit: at most 20 steps (step 20 is <|chunk_eos|>), the unit text below 28 characters
+    // (sample_with_hidden_and_token); the whole unit goes to the TTS once, </unit> once at the end of the unit
+    const int max_unit_steps         = 20;
     bool llm_finish                  = false;
     bool local_is_end_of_turn        = false;
     int  current_chunk_tokens        = 0;
-    const int max_chunk_tokens       = ctx_omni->max_new_speak_tokens_per_chunk;
+    int  unit_steps                  = 0;
+    std::string unit_text;
     bool chunk_limit_reached         = false;
     const int llm_n_embd             = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
     double first_tok_ms              = -1.0;  // [prof] decode 起点 -> 首 token 前向结束
@@ -10791,16 +10806,16 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         }
 
         response.clear();
-        int jl = 0;
         int total_tokens_generated = 0;
         std::vector<llama_token> chunk_token_ids;
         std::vector<float>       chunk_hidden_states;
         local_is_end_of_turn     = false;
 
-        while (jl < step_size && !llm_finish
-               && !ctx_omni->break_event.load()
-               && !chunk_limit_reached)
-        {
+        while (!llm_finish && !ctx_omni->break_event.load()) {
+            if (unit_steps == max_unit_steps - 1) {
+                chunk_limit_reached = true;
+                break;
+            }
             const char * tmp = nullptr;
             float *      hidden_states = nullptr;
             llama_token  sampled_token = 0;
@@ -10808,7 +10823,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             const bool spec_before = dup->spec_speak_pos >= 0;
             tmp = llama_loop_with_hidden_and_token(
                 ctx_omni, params, ctx_omni->ctx_sampler,
-                ctx_omni->n_past, hidden_states, sampled_token, &dup->deferred_tokens, &dup->spec_speak_pos);
+                ctx_omni->n_past, hidden_states, sampled_token, &dup->deferred_tokens, &dup->spec_speak_pos,
+                unit_steps > 0 ? &unit_text : nullptr);
+            unit_steps++;
             if (spec_before && sampled_token == ctx_omni->special_token_speak) {
                 spec_used = 1;
             }
@@ -10824,15 +10841,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 chunk_token_ids.push_back(sampled_token);
                 chunk_hidden_states.insert(chunk_hidden_states.end(),
                                            hidden_states, hidden_states + llm_n_embd);
-                jl++;
                 current_chunk_tokens++;
                 if (current_chunk_tokens == 1) {
                     print_with_timestamp("[prof] llm first text token ms=%.1f\n",
                                          std::chrono::duration<double, std::milli>(
                                              std::chrono::high_resolution_clock::now() - t_dec_begin).count());
-                }
-                if (max_chunk_tokens > 0 && current_chunk_tokens >= max_chunk_tokens) {
-                    chunk_limit_reached = true;
                 }
             }
 
@@ -10885,6 +10898,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
         // chunk 限制：强制补 <|chunk_eos|> token 结束本轮
         if (chunk_limit_reached) {
+            print_with_timestamp("Duplex decode: unit reaches %d steps, <|chunk_eos|>\n", max_unit_steps);
             if (ctx_omni->special_token_chunk_eos >= 0) {
                 defer_token(ctx_omni->special_token_chunk_eos);
             }
@@ -10892,7 +10906,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             current_chunk_tokens  = 0;
         }
 
-        // duplex chunk 末尾写入 </unit>；未结束时（满 step_size）下一次采样要读它的输出，不能推迟
+        // duplex unit 末尾写入 </unit>（推迟到下一次 prefill）；break_event 或采样失败时立即写入
         if (ctx_omni->special_token_unit_end >= 0) {
             if (llm_finish) {
                 defer_token(ctx_omni->special_token_unit_end);
