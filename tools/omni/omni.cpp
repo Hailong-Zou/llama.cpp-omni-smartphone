@@ -1308,6 +1308,7 @@ static llama_token duplex_sample(struct omni_context * ctx_omni, const common_pa
     }
 
     logits[ctx_omni->special_token_tts_pad] = -INFINITY;
+    logits[ctx_omni->special_token_chunk_eos] = -INFINITY;
     std::vector<llama_token> & hist = ctx_omni->duplex_sampled;
     const size_t n_hist = std::min<size_t>(hist.size(), sp.penalty_last_n);
     for (llama_token t : std::set<llama_token>(hist.end() - n_hist, hist.end())) {
