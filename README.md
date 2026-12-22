@@ -16,7 +16,7 @@ The base of this code is llama.cpp-omni at upstream commit `8730567`.
 [![Platform: Android SM8750](https://img.shields.io/badge/Platform-Android%20SM8750-green)](#1-requirements)
 [![Backends: CPU + Hexagon NPU](https://img.shields.io/badge/Backends-CPU%20%2B%20Hexagon%20NPU-purple)](docs/SM8750_CONFIG.md)
 
-[Requirements](#1-requirements) | [Models](#2-models) | [Build](#3-build) | [Deploy](#4-deploy) | [Run](#5-run) | [Analyze](#6-analyze) | [Results](#7-results) | [Citation](#citation) | [Acknowledgements](#acknowledgements)
+[Requirements](#1-requirements) | [Models](#2-models) | [Build](#3-build) | [Deploy](#4-deploy) | [Run](#5-run) | [Analyze](#6-analyze) | [Results](#7-results) | [Demo](#8-demo) | [Citation](#citation) | [Acknowledgements](#acknowledgements)
 
 > **Highlight:** the e2e first response is 969 ms (P50) on SM8750, in run `npuduplex_20261206_1905`.
 
@@ -229,6 +229,93 @@ Run `npuduplex_20261206_1905` used SM8750, Android 15, screen on, battery 85 % a
 | P50 | 969 |
 
 The values change from run to run.
+
+## 8. Demo
+
+The demo is a real full-duplex conversation with the model.
+The phone does all the inference, with the same settings as the test program in section 5.
+A browser on a laptop sends the camera images and the microphone audio to the phone, and plays the reply.
+
+The data path is: laptop browser, SSH tunnel, server host, `adb forward`, phone port `127.0.0.1:8080`.
+Browsers give camera and microphone access only to `https` pages and to `localhost` pages.
+Thus the SSH tunnel must end at `localhost` on the laptop.
+The command `adb forward` listens on `localhost` of the host that runs the `adb` server.
+Thus the SSH tunnel must go to that host.
+If you use `adb` in a container with the `adb` server on the container host, the forward is on the container host.
+
+Use the variables `SERIAL` and `PHONE_DIR` of section 4. To use a port other than `8080`, change `8080` in steps 4 to 7.
+
+1. Build the demo program on the host, in the repository root.
+   ```bash
+   cmake --build build-android-npu --target llama-omni-demo-duplex -j 8
+   ```
+2. Push the demo program and the demo page.
+   ```bash
+   adb -s $SERIAL push build-android-npu/bin/llama-omni-demo-duplex $PHONE_DIR/build/bin/
+   ```
+   ```bash
+   adb -s $SERIAL shell chmod 755 $PHONE_DIR/build/bin/llama-omni-demo-duplex
+   ```
+   ```bash
+   adb -s $SERIAL shell mkdir -p $PHONE_DIR/tools/omni/demo
+   ```
+   ```bash
+   adb -s $SERIAL push tools/omni/demo/demo-duplex.html $PHONE_DIR/tools/omni/demo/
+   ```
+3. Make sure that no other program uses the NPU of the phone.
+4. On the server host, start the demo program on the phone. Keep this terminal open.
+   ```bash
+   adb -s $SERIAL shell -t "cd $PHONE_DIR && export LD_LIBRARY_PATH=$PHONE_DIR/build/bin ADSP_LIBRARY_PATH=$PHONE_DIR/build/bin GGML_HEXAGON_NDEV=4 GGML_HEXAGON_ARCH=79 && build/bin/llama-omni-demo-duplex -m model/MiniCPM-o-4_5-Q4_0.gguf --vision model/vision/MiniCPM-o-4_5-vision-Q4_0.gguf --audio model/audio/MiniCPM-o-4_5-audio-Q4_0.gguf --tts model/tts/MiniCPM-o-4_5-tts-Q4_0.gguf --port 8080"
+   ```
+   Wait for the line `[demo] ready: http://localhost:8080`. The program only serves the page now. It does not load the models.
+5. On the server host, in a second terminal, forward the port to the phone.
+   ```bash
+   adb -s $SERIAL forward tcp:8080 tcp:8080
+   ```
+6. On the laptop, open the SSH tunnel to the server host. Keep this terminal open.
+   ```bash
+   ssh -N -L 8080:localhost:8080 <USER>@<SERVER_HOST>
+   ```
+7. On the laptop, open `http://localhost:8080` in Chrome or Firefox.
+   Select the camera. Click **Start**. Let the browser use the camera and the microphone.
+   **Start** loads the models. This takes approximately 25 s. Speak after the page shows `in session`.
+   Use headphones. The page uses echo cancellation, but the sound of a speaker can go back into the microphone.
+8. To stop, click **Stop** on the page first. Then push Ctrl-C in the terminal of step 4.
+   If the program continues to run, stop it with this command:
+   ```bash
+   adb -s $SERIAL shell pkill -f llama-omni-demo-duplex
+   ```
+9. On the server host, remove the forward.
+   ```bash
+   adb -s $SERIAL forward --remove tcp:8080
+   ```
+
+The page shows the camera image, the state LISTEN or SPEAK, the text of the model and the first response of each turn.
+The first response has the definition of section 6: it is the time to the first audio chunk.
+This chunk can start with silence. Thus you hear the first word later than this time.
+The page sends 1 s of audio (16 kHz) and one camera image (540 x 960 JPEG) each second.
+The phone submits the image at once and the audio 1 s later, as the test program does (`--vpm-slot`).
+If the next message arrives before this time, the phone submits the audio at once. Thus a network delay does not stay.
+The page plays the reply with a jitter buffer of 200 ms (`JITTER_MS` in `tools/omni/demo/demo-duplex.html`).
+The time from the end of one second of audio to the start of the first audio chunk has these parts:
+
+- 1 s, because the phone submits the audio 1 s after it receives it.
+- The first response.
+- The network time in the two directions.
+- The jitter buffer.
+
+Each **Start** is a new conversation. **Stop** ends the inference and removes the models from memory.
+If you close or refresh the page, the inference also ends. The demo program continues to serve the page.
+
+Use a browser on a computer, through `adb forward`. If that computer runs the `adb` server, step 6 is not necessary.
+The phone browser can also open the page after step 4, but the camera of the phone makes the model much slower.
+
+`tools/omni/demo/demo-replay.py` sends a test case through the WebSocket of the demo program, one frame each second.
+It writes `perf_report.json` for `analyze_perf.py` (section 6). It needs only the Python standard library.
+
+```bash
+python3 tools/omni/demo/demo-replay.py ws://localhost:8080/ws tools/omni/assets/test_case/duplex_omni_test_case/duplex_omni_test_case_ 36 demo-output
+```
 
 ## Citation
 
