@@ -20,6 +20,17 @@ The base of this code is llama.cpp-omni at upstream commit `8730567`.
 
 > **Highlight:** the e2e first response is 969 ms (P50) on SM8750, in run `npuduplex_20261206_1905`.
 
+## Demo
+
+[Demo video](duplex_demo.mp4)
+
+- The model runs fully on the phone (CPU + NPU). The web server also runs on the phone.
+- The computer does no inference. It only starts the program through `adb`, forwards the port and opens the web page. The page provides the camera, the microphone and the speaker.
+- We use the camera of the computer, because the phone's own camera competes with the model for hardware resources and makes it much slower.
+- Future work: remove the computer from the setup.
+
+For the steps, see [section 8](#8-demo).
+
 ## 1. Requirements
 
 | Item | Version that we used |
