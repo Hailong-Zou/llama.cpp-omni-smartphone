@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiniCPM-o 4.5 full-duplex demo</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #f4f4f2; color: #1d1d1b; }
+  header { padding: 10px 16px; background: #1d1d1b; color: #f4f4f2; display: flex; gap: 16px; align-items: baseline; }
+  header h1 { font-size: 18px; margin: 0; }
+  #conn { font-size: 14px; }
+  main { display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; }
+  section { background: #fff; border-radius: 8px; padding: 12px; }
+  #left { flex: 0 0 auto; }
+  #right { flex: 1 1 320px; min-width: 280px; }
+  video { width: 270px; height: 480px; background: #000; border-radius: 6px; object-fit: cover; display: block; }
+  .controls { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+  select, button { font-size: 15px; padding: 6px 10px; }
+  select { max-width: 270px; }
+  #state { display: inline-block; font-weight: bold; padding: 4px 12px; border-radius: 4px; }
+  #state.listen { background: #dfe9f5; color: #1f4e8c; }
+  #state.speak { background: #f8e0c8; color: #8a4410; }
+  #text { margin-top: 12px; min-height: 160px; max-height: 360px; overflow-y: auto; line-height: 1.5; }
+  #text p { margin: 0 0 8px 0; }
+  h2 { font-size: 15px; margin: 16px 0 4px 0; }
+  #first { margin: 0; padding-left: 20px; font-variant-numeric: tabular-nums; }
+  #info { font-size: 13px; color: #666; margin-top: 8px; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header><h1>MiniCPM-o 4.5 full duplex</h1><span id="conn">ready</span></header>
+<main>
+  <section id="left">
+    <video id="preview" autoplay muted playsinline></video>
+    <div class="controls">
+      <select id="camera"><option value="">default camera</option></select>
+      <button id="start">Start</button>
+      <button id="stop" disabled>Stop</button>
+    </div>
+    <div id="info"></div>
+  </section>
+  <section id="right">
+    <span id="state" class="listen">LISTEN</span>
+    <div id="text"></div>
+    <h2>First response of each turn</h2>
+    <ol id="first"></ol>
+  </section>
+</main>
+<script>
+"use strict";
+// Playback starts JITTER_MS after a chunk arrives when no audio is in the queue.
+// Chunks that arrive late by less than this time play without a gap.
+const JITTER_MS = 200;
+const IN_RATE = 16000;                       // uplink audio: 1 s = 16000 samples, int16
+const OUT_RATE = 24000;                      // downlink audio of the model
+const IMG_W = 540, IMG_H = 960;              // image size and format of the test case (JPEG, portrait)
+const JPEG_QUALITY = 0.9;
+
+const $ = (id) => document.getElementById(id);
+const video = $("preview"), cameraSel = $("camera"), startBtn = $("start"), stopBtn = $("stop");
+const canvas = document.createElement("canvas");
+canvas.width = IMG_W; canvas.height = IMG_H;
+
+let ws = null, ctx = null, micStream = null, camStream = null, micSource = null, capNode = null;
+let resampler = null, pcm = [], playAt = 0, nSent = 0, turnPara = null, curTurn = -1;
+
+// Streaming windowed-sinc resampler (Hann window), from the AudioContext rate to 16 kHz.
+class Resampler {
+  constructor(inRate, outRate) {
+    this.step = inRate / outRate;                       // input samples for each output sample
+    this.cut = Math.min(1, outRate / inRate) * 0.95;    // cutoff as a fraction of the input Nyquist frequency
+    this.half = 16 * Math.ceil(this.step);              // half width of the filter, input samples
+    this.buf = new Float32Array(this.half);
+    this.t = this.half;                                 // position of the next output sample in buf
+  }
+  tap(d) {
+    const x = this.cut * d;
+    const sinc = x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+    return this.cut * sinc * (0.5 + 0.5 * Math.cos(Math.PI * d / this.half));
+  }
+  push(x) {
+    const b = new Float32Array(this.buf.length + x.length);
+    b.set(this.buf); b.set(x, this.buf.length); this.buf = b;
+    const out = [];
+    while (this.t + this.half < this.buf.length) {
+      const c = Math.floor(this.t);
+      let s = 0;
+      for (let k = c - this.half + 1; k <= c + this.half; k++) s += this.buf[k] * this.tap(this.t - k);
+      out.push(s);
+      this.t += this.step;
+    }
+    const drop = Math.floor(this.t) - this.half;
+    if (drop > 0) { this.buf = this.buf.slice(drop); this.t -= drop; }
+    return out;
+  }
+}
+
+const CAPTURE_WORKLET = `
+class Capture extends AudioWorkletProcessor {
+  process(inputs) { if (inputs[0][0]) this.port.postMessage(inputs[0][0].slice(0)); return true; }
+}
+registerProcessor("capture", Capture);`;
+
+async function listCameras() {
+  const keep = cameraSel.value;
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+  cameraSel.innerHTML = "";
+  cams.forEach((d, i) => cameraSel.add(new Option(d.label || "camera " + (i + 1), d.deviceId)));
+  if (cams.some((d) => d.deviceId === keep)) cameraSel.value = keep;
+}
+
+async function openCamera() {
+  if (camStream) camStream.getTracks().forEach((t) => t.stop());
+  const v = cameraSel.value ? { deviceId: { exact: cameraSel.value } } : true;
+  camStream = await navigator.mediaDevices.getUserMedia({ video: v });
+  video.srcObject = camStream;
+  await video.play();
+}
+
+// The image of the frame: centre crop to the test case aspect ratio, then scale to 540x960.
+function grabJpeg() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  let sw = vw, sh = vh;
+  if (vw * IMG_H > vh * IMG_W) sw = vh * IMG_W / IMG_H; else sh = vw * IMG_H / IMG_W;
+  canvas.getContext("2d").drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, IMG_W, IMG_H);
+  return new Promise((resolve) => canvas.toBlob((b) => resolve(b.arrayBuffer()), "image/jpeg", JPEG_QUALITY));
+}
+
+// One message per second: 16000 int16 samples, then the JPEG image.
+async function sendChunk(samples) {
+  const s16 = new Int16Array(IN_RATE);
+  for (let i = 0; i < IN_RATE; i++) s16[i] = Math.max(-32768, Math.min(32767, Math.round(samples[i] * 32768)));
+  const jpg = new Uint8Array(await grabJpeg());
+  const msg = new Uint8Array(2 * IN_RATE + jpg.length);
+  msg.set(new Uint8Array(s16.buffer), 0);
+  msg.set(jpg, 2 * IN_RATE);
+  if (ws && ws.readyState === WebSocket.OPEN) { ws.send(msg); nSent++; }
+}
+
+function onCapture(e) {
+  for (const v of resampler.push(e.data)) pcm.push(v);
+  while (pcm.length >= IN_RATE) sendChunk(pcm.splice(0, IN_RATE));
+}
+
+// Chunks play back to back; on an empty queue the next chunk starts JITTER_MS later.
+// Returns the arrival time and the start time on the audio clock (s).
+function playChunk(samples) {
+  const buf = ctx.createBuffer(1, samples.length, OUT_RATE);
+  buf.copyToChannel(samples, 0);
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ctx.destination);
+  const arrive = ctx.currentTime;
+  if (playAt < arrive) playAt = arrive + JITTER_MS / 1000;
+  src.start(playAt);
+  const start = playAt;
+  playAt += buf.duration;
+  return [arrive, start];
+}
+
+function onMessage(e) {
+  if (e.data instanceof ArrayBuffer) {            // audio: f64 time, i32 turn, i32 final, f32 samples
+    const v = new DataView(e.data), samples = new Float32Array(e.data, 16);
+    const [arrive, start] = playChunk(samples);
+    // playback record for the timing analysis (play.jsonl on the phone)
+    e.target.send(JSON.stringify({ type: "play", t: v.getFloat64(0, true), turn: v.getInt32(8, true),
+                                   final: v.getInt32(12, true), n: samples.length, arrive: arrive, start: start }));
+    return;
+  }
+  const m = JSON.parse(e.data);
+  if (m.type === "state") {
+    onState(m.state);
+  } else if (m.type === "frame") {
+    $("state").textContent = m.speak ? "SPEAK" : "LISTEN";
+    $("state").className = m.speak ? "speak" : "listen";
+    if (m.speak && m.turn !== curTurn) {
+      curTurn = m.turn;
+      turnPara = document.createElement("p");
+      $("text").appendChild(turnPara);
+    }
+    if (m.speak && m.text) {
+      turnPara.textContent += m.text;
+      $("text").scrollTop = $("text").scrollHeight;
+    }
+    const queued = Math.max(0, playAt - ctx.currentTime) * 1000;
+    $("info").textContent = "sent " + nSent + " s, frame " + m.seq + ", audio queue " + queued.toFixed(0) + " ms";
+  } else if (m.type === "first_response") {
+    const li = document.createElement("li");
+    li.textContent = "turn " + (m.turn + 1) + ": " + m.ms.toFixed(0) + " ms";
+    $("first").appendChild(li);
+  }
+}
+
+// The browser can open the Android capture stream after getUserMedia returns. An AudioContext opened before it
+// plays with the media usage instead of the voice communication usage (HeyTap browser: no sound after a restart).
+// Thus the AudioContext waits for the first microphone data.
+function micData(stream) {
+  return new Promise((resolve) => {
+    const rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => {
+      if (e.data.size > 0) { rec.ondataavailable = null; rec.stop(); resolve(); }
+    };
+    rec.start(50);
+  });
+}
+
+async function start() {
+  startBtn.disabled = true;
+  $("conn").textContent = "starting";
+  micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, channelCount: 1 } });
+  await listCameras();
+  await openCamera();
+  await listCameras();
+  await micData(micStream);
+  ctx = new AudioContext();
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([CAPTURE_WORKLET], { type: "text/javascript" })));
+  resampler = new Resampler(ctx.sampleRate, IN_RATE);
+  pcm = []; playAt = 0; nSent = 0;
+  ws = new WebSocket("ws://" + location.host + "/ws");
+  ws.binaryType = "arraybuffer";
+  ws.onmessage = onMessage;
+  ws.onclose = () => release("disconnected");
+  ws.onopen = () => { stopBtn.disabled = false; };
+}
+
+// The server sends the session state: starting (the models load), in session, stopping, ready (the session ended),
+// busy (another page is in a session). Audio and images go to the server only in session.
+function onState(s) {
+  if (s === "in session") {
+    $("conn").textContent = "in session, mic " + ctx.sampleRate + " Hz";
+    micSource = ctx.createMediaStreamSource(micStream);
+    capNode = new AudioWorkletNode(ctx, "capture");
+    capNode.port.onmessage = onCapture;
+    micSource.connect(capNode);
+    capNode.connect(ctx.destination);           // the node outputs silence; the connection keeps it running
+  } else if (s === "ready" || s === "busy") {
+    release(s === "busy" ? "busy: another page is in a session" : "ready");
+  } else {
+    $("conn").textContent = s;
+  }
+}
+
+// Stop: the server ends the session and then sends "ready".
+function stop() {
+  stopBtn.disabled = true;
+  if (micSource) micSource.disconnect();
+  $("conn").textContent = "stopping";
+  ws.send(JSON.stringify({ type: "stop" }));
+}
+
+function release(text) {
+  if (!ws) return;
+  const w = ws; ws = null;
+  w.onclose = null;
+  w.onmessage = null;
+  w.close();
+  if (micSource) micSource.disconnect();
+  if (capNode) capNode.disconnect();
+  micStream.getTracks().forEach((t) => t.stop());
+  camStream.getTracks().forEach((t) => t.stop());
+  ctx.close();
+  micSource = capNode = null;
+  $("conn").textContent = text;
+  stopBtn.disabled = true;
+  startBtn.disabled = false;
+}
+
+startBtn.onclick = () => start().catch((err) => {
+  $("conn").textContent = "error: " + err.message;
+  for (const s of [micStream, camStream]) if (s) s.getTracks().forEach((t) => t.stop());
+  startBtn.disabled = false;
+});
+stopBtn.onclick = stop;
+cameraSel.onchange = () => { if (camStream && ws) openCamera(); };
+listCameras();
+</script>
+</body>
+</html>
