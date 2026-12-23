@@ -5959,6 +5959,7 @@ static bool generate_audio_tokens_local(
         n_past_tts = ctx_omni->tts_n_past_accumulated;
         print_with_timestamp("TTS Local: chunk %d - keeping KV cache, n_past_tts=%d\n", chunk_idx, n_past_tts);
     }
+    const bool is_turn_start = n_past_tts == 0;  // official: tts_text_start_pos == 0
     // 使用包含 audio_bos 的 condition 进行 prefill
     const auto t_tts_pf_0 = std::chrono::high_resolution_clock::now();  // [prof] 条件 prefill 起点
     if (!prefill_with_emb_tts(ctx_omni, params,
@@ -6007,11 +6008,12 @@ static bool generate_audio_tokens_local(
     //   max_token_per_chunk = 25 + 1  # 26
     //   min_token_per_chunk = 25 + 1  # 26
     //   if end_of_turn: min_token_per_chunk = 0
+    //   if tts_text_start_pos == 0: min_token_per_chunk = 0 (first unit of a turn, may stop before 1 s)
     //   Of the 26, generate_chunk keeps 25 (see max_audio_tokens): no EOS in the 25 tokens that stay.
     // - 单工模式: 设置最小 100 个 tokens，防止 TTS 过早生成 EOS
     //   10 个中文字约需要 100-150 个 audio tokens (每字 10-15 tokens)
     const int min_new_tokens = ctx_omni->duplex_mode ? 
-        (is_end_of_turn ? 0 : 25) : 
+        (is_end_of_turn || is_turn_start ? 0 : 25) : 
         100;  // 🔧 单工模式：至少生成 100 个 tokens 防止过早 EOS
     
     // 🚀 流水线优化：Token2Wav需要28个tokens (25+3 lookahead)才能输出音频
@@ -6140,6 +6142,11 @@ static bool generate_audio_tokens_local(
                              htp_tts_dec.vtcm_wait_us / 1000.0,
                              n_tokens_with_bos, tts_prefill_ms, ctx_omni->tts_prof_refwd_ms,
                              ctx_omni->tts_prof_head_ms, ctx_omni->tts_prof_sample_ms);
+    }
+    // First unit of a turn: the official code pads audio shorter than 1 s with zeros on the left. Token2Wav here runs
+    // fixed windows of 28 tokens, so silence tokens (4218) go before the speech: the unit stays 1 s and joins unit 2.
+    if (is_turn_start && !is_end_of_turn) {
+        stream_buffer.insert(stream_buffer.begin(), 25 - stream_buffer.size(), 4218);
     }
     // 问题：如果只推送 25 tokens，T2W buffer 从 3->28，处理后剩余 3 个 tokens
     //       这 3 个 tokens 是当前 chunk 的最后 3 个，要等到下一个 chunk 才被处理
