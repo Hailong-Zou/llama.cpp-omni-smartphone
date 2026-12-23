@@ -307,8 +307,9 @@ The time from the end of one second of audio to the start of the first audio chu
 Each **Start** is a new conversation. **Stop** ends the inference and removes the models from memory.
 If you close or refresh the page, the inference also ends. The demo program continues to serve the page.
 
-Use a browser on a computer, through `adb forward`. If that computer runs the `adb` server, step 6 is not necessary.
-The phone browser can also open the page after step 4, but the camera of the phone makes the model much slower.
+Use the camera and microphone of a computer, because the phone's camera competes with the model for hardware resources and makes it much slower.
+Open the page on that computer through `adb forward`. If that computer runs the `adb` server, step 6 is not necessary.
+The phone browser can also open the page after step 4.
 
 `tools/omni/demo/demo-replay.py` sends a test case through the WebSocket of the demo program, one frame each second.
 It writes `perf_report.json` for `analyze_perf.py` (section 6). It needs only the Python standard library.
