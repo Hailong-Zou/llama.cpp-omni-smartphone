@@ -22,7 +22,7 @@ The base of this code is llama.cpp-omni at upstream commit `8730567`.
 
 ## Demo
 
-[Demo video](duplex_demo.mp4)
+https://github.com/user-attachments/assets/95713953-2179-4c6b-bed1-798008732c0a
 
 - The model runs fully on the phone (CPU + NPU). The web server also runs on the phone.
 - The computer does no inference. It only starts the program through `adb`, forwards the port and opens the web page. The page provides the camera, the microphone and the speaker.
